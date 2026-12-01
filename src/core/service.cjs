@@ -13,6 +13,18 @@ function canConfigure(user) {
   return user.role === 'admin' || user.role === 'configurator';
 }
 
+function folderScope(store, user, value) {
+  demand(object(value) && ['job', 'template', 'processing'].includes(value.kind), 'Выберите раздел папки.');
+  if (value.kind !== 'template') return '';
+  const scope = id(value.scope);
+  demand(canConfigure(user) && store.connection(scope), 'Доступ к подключению закрыт.');
+  return scope;
+}
+
+function folderSettingsKey(user) {
+  return `folderStates:${user.id}`;
+}
+
 function safeToSee(user, owner) {
   return user.role === 'admin' || user.id === owner;
 }
@@ -130,6 +142,7 @@ class Service {
       })),
       runs: store.runs(user.role === 'admin' ? null : user.id),
       folders: store.folders().filter(row => row.kind === 'job' ? row.scope === user.id : editor),
+      folderStates: store.setting(folderSettingsKey(user)) ?? {},
       options: visible.map(record => {
         const option = formTemplate(record.published, record.version);
         if (record.draft.connectionId === option.connectionId) option.folder = record.draft.folder;
@@ -160,12 +173,24 @@ class Service {
   }
 
   saveFolder(user, value) {
-    demand(['template', 'job'].includes(value.kind), 'Выберите раздел папки.');
-    const workspace = value.kind === 'template' ? id(value.scope) : user.id;
-    if (value.kind === 'template') demand(canConfigure(user) && this.store.connection(workspace), 'Доступ к подключению закрыт.');
+    const scope = folderScope(this.store, user, value);
+    if (value.kind === 'processing') demand(canConfigure(user), 'Папки обработок создаёт настройщик.');
     const name = folder(value.path);
     demand(name, 'Введите имя папки.');
-    this.store.putFolder(value.kind, workspace, name);
+    this.store.putFolder(value.kind, value.kind === 'job' ? user.id : scope, name);
+  }
+
+  saveFolderState(user, value) {
+    const scope = folderScope(this.store, user, value);
+    const path = folder(value.path);
+    demand(path && typeof value.open === 'boolean', 'Укажите папку и её состояние.');
+    const archived = value.kind === 'template' && value.archived === true;
+    const key = folderSettingsKey(user);
+    this.store.transaction(() => {
+      const states = this.store.setting(key) ?? {};
+      states[JSON.stringify([value.kind, scope, archived, path])] = value.open;
+      this.store.saveSetting(key, states);
+    });
   }
 
   saveProcessing(user, value) {
@@ -176,22 +201,23 @@ class Service {
     const scope = value.scope ?? 'source';
     demand(['source', 'workbook'].includes(scope), 'Выберите область обработки.');
     demand(!previous || (previous.scope ?? 'source') === scope, 'Для другой области создайте отдельную обработку.');
+    const processingFolder = folder(value.folder === undefined ? previous?.folder : value.folder);
+    let processing;
     if (scope === 'workbook') {
-      const processing = validateWorkbook({ ...value, id: processingId });
+      processing = validateWorkbook({ ...value, id: processingId });
       const previousIds = new Set(previous ? processingTemplates(previous) : []);
       for (const templateId of processingTemplates(processing)) {
         const record = this.store.template(templateId);
         demand(record?.published && (!record.archived_at || previousIds.has(templateId)), 'Выберите опубликованный шаблон для каждого источника.');
       }
-      this.store.putProcessing(processing);
-      return processingId;
+    } else {
+      const templateId = id(value.templateId);
+      demand(!previous || previous.templateId === templateId, 'Создайте отдельную обработку для другого шаблона.');
+      const record = this.store.template(templateId);
+      demand(previous || !record?.archived_at, 'Восстановите шаблон для создания обработки.');
+      processing = validateProcessing({ ...value, id: processingId, type: previous?.type }, record?.published);
     }
-    const templateId = id(value.templateId);
-    demand(!previous || previous.templateId === templateId, 'Создайте отдельную обработку для другого шаблона.');
-    const record = this.store.template(templateId);
-    demand(previous || !record?.archived_at, 'Восстановите шаблон для создания обработки.');
-    const processing = validateProcessing({ ...value, id: processingId, type: previous?.type }, record?.published);
-    this.store.putProcessing(processing);
+    this.store.putProcessing({ ...processing, folder: processingFolder });
     return processingId;
   }
 

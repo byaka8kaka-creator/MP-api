@@ -245,6 +245,8 @@ async function actions(action, value) {
       return service.dictionaryOptions(user, value);
     case 'folder':
       return service.saveFolder(user, value);
+    case 'folderState':
+      return service.saveFolderState(user, value);
     case 'job':
       return service.saveJob(user, value);
     case 'deleteJob':

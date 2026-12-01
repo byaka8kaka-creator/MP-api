@@ -1107,6 +1107,65 @@ test('обработка кластеров разворачивает dailyStat
   assert.equal(preview.rows[1].stat.normQuery, 'сухой корм');
 });
 
+test('раскрытие папок сохраняется в базе отдельно для аккаунтов, разделов и подключений', async t => {
+  const { service, store, user } = await fixture(t);
+  const other = store.createUser('other-configurator', 'FixturePassword!234', 'configurator');
+  const states = [
+    [['job', '', false, 'Реклама'], true],
+    [['job', '', false, 'Реклама/Своды'], false],
+    [['job', '', false, 'Поставки/Своды'], true],
+    [['processing', '', false, 'Реклама/Своды'], true],
+    [['template', 'wildberries', false, 'Реклама/Своды'], false],
+    [['template', 'wildberries', true, 'Реклама/Своды'], true],
+    [['template', 'ozon', false, 'Реклама/Своды'], true],
+  ];
+
+  assert.deepEqual(service.workspace(user).folderStates, {});
+  service.saveFolderState(user, { kind: 'job', path: 'Реклама', open: false });
+  for (const [[kind, scope, archived, path], open] of states) {
+    service.saveFolderState(user, { kind, scope, archived, path, open });
+  }
+  assert.deepEqual(service.workspace(other).folderStates, {});
+  service.saveFolderState(other, { kind: 'template', scope: 'wildberries', path: 'Реклама / Своды', open: true });
+
+  const reopened = new Store(store.root);
+  try {
+    const restarted = new Service(reopened);
+    assert.deepEqual(restarted.workspace(user).folderStates, Object.fromEntries(states.map(([key, open]) => [JSON.stringify(key), open])));
+    assert.deepEqual(restarted.workspace(other).folderStates, {
+      [JSON.stringify(['template', 'wildberries', false, 'Реклама/Своды'])]: true,
+    });
+  } finally {
+    reopened.close();
+  }
+});
+
+test('папки обработок поддерживают вложенные пути и перенос обеих областей обработки', async t => {
+  const { service, store, user } = await fixture(t);
+  const other = store.createUser('processing-reader', 'FixturePassword!234', 'user');
+  const folder = { kind: 'processing', path: 'Реклама / Своды' };
+  assert.throws(() => service.saveFolder(other, folder), /настройщик/);
+  service.saveFolder(user, folder);
+  assert.ok(service.workspace(user).folders.some(item => item.kind === 'processing' && item.path === 'Реклама/Своды'));
+
+  const source = { name: 'Строки заказов', templateId: 'wb-orders' };
+  const workbook = {
+    name: 'Вся книга заказов', scope: 'workbook', folder: 'Реклама / Своды',
+    sources: [{ alias: 'orders', templateId: 'wb-orders' }], steps: [],
+    sheets: [{ name: 'Заказы', input: 'orders', columns: [{ path: 'id', name: 'ID' }] }],
+  };
+  const sourceId = service.saveProcessing(user, source);
+  const workbookId = service.saveProcessing(user, workbook);
+  assert.equal(store.processing(sourceId).folder, '');
+  service.saveProcessing(user, { ...source, id: sourceId, folder: ' Реклама / Своды ' });
+  service.saveProcessing(user, { ...source, id: sourceId, name: 'Переименованная обработка' });
+  assert.deepEqual(service.workspace(user).processings.map(item => [item.id, item.folder]), [
+    [sourceId, 'Реклама/Своды'], [workbookId, 'Реклама/Своды'],
+  ]);
+  service.saveProcessing(user, { ...workbook, id: workbookId, folder: '' });
+  assert.equal(store.processing(workbookId).folder, '');
+});
+
 test('удаление выгрузки сохраняет шаблон, обработку и запуски при обновлении базы', async t => {
   const fx = await fixture(t, () => ({ body: '{"data":{"products":[{"product":{"nmId":11},"statistic":' +
     '{"selected":{"period":{"start":"2026-11-18","end":"2026-11-19"}}}}]}}' }));

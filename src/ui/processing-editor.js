@@ -181,6 +181,7 @@ function processingEditor(saved) {
   const getDefaults = () => choices.find(item => item.id === template.value).processingDefaults;
   let defaults = getDefaults();
   const name = input(saved?.name ?? defaults.name, { required: true, maxlength: 160 });
+  const folder = input(saved?.folder, { placeholder: 'Реклама / Своды', maxlength: 250 });
   const raw = textarea('', 18, 'Шаги и колонки JSON');
   const editorError = h('p', { class: 'notice error', hidden: true, role: 'alert' });
   const pane = stack();
@@ -201,7 +202,7 @@ function processingEditor(saved) {
   };
   const payload = () => {
     const { sources, steps, sheets, columns } = recipe();
-    return pretty({ id: saved?.id, name: name.value, scope: scope.value, steps,
+    return pretty({ id: saved?.id, name: name.value, folder: folder.value, scope: scope.value, steps,
       ...(isWorkbook() ? { sources, sheets } : { templateId: template.value, columns }) });
   };
 
@@ -305,7 +306,7 @@ function processingEditor(saved) {
   });
   openRecipe(saved ? parseEditable(saved.recipeJson) : defaults);
   formModal(saved ? 'Изменить обработку' : 'Новая обработка', [
-    fields(field('Название', name), field('Область обработки', scope)), templateField,
+    fields(field('Название', name), field('Папка', folder), field('Область обработки', scope), templateField),
     fields(field('Режим редактирования', modeChoice), cluster(loadPreset)), editorError, pane,
     h('details', { class: 'fold', open: true }, h('summary', {}, 'Проверка на сохранённом запуске'),
       stack(field('Запуск для предпросмотра', runSelect), available, cluster(preview, reload), result)),

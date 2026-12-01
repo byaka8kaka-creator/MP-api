@@ -11,7 +11,7 @@ const week = [[1, 'Пн'], [2, 'Вт'], [3, 'Ср'], [4, 'Чт'], [5, 'Пт'], [
 const datetime = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'short', timeStyle: 'short' });
 const runDatetime = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'short', timeStyle: 'medium' });
 const number = new Intl.NumberFormat('ru-RU');
-const state = { user: null, workspace: null, page: 'jobs', connectionId: null, refreshKey: '', refreshing: false };
+const state = { user: null, workspace: null, page: 'jobs', connectionId: null, folderStates: null, refreshKey: '', refreshing: false };
 let toastTimeout;
 let fieldCount = 0;
 let liveRunDetails;
@@ -215,12 +215,15 @@ function formModal(title, content, label, submit) {
 }
 
 async function refresh(force = false) {
-  if (!state.user || state.user.must_change || state.refreshing) return;
+  const user = state.user;
+  if (!user || user.must_change || state.refreshing) return;
   state.refreshing = true;
   try {
-    const workspace = await call('workspace');
+    const { folderStates, ...workspace } = await call('workspace');
+    if (state.user !== user) return;
+    state.folderStates ??= folderStates;
     const key = JSON.stringify(workspace);
-    if (state.user && (force || key !== state.refreshKey)) {
+    if (force || key !== state.refreshKey) {
       state.workspace = workspace;
       state.refreshKey = key;
       state.user = workspace.user;
@@ -279,7 +282,7 @@ function loginPage() {
 async function logout() {
   await call('logout');
   if (editor.open) editor.close();
-  Object.assign(state, { user: null, workspace: null, page: 'jobs', refreshKey: '' });
+  Object.assign(state, { user: null, workspace: null, page: 'jobs', folderStates: null, refreshKey: '' });
   render();
 }
 
@@ -317,12 +320,23 @@ function folderTree(items, folders, pathFor) {
   return tree;
 }
 
-function groupFolders(items, folders, pathFor, renderItems) {
+function groupFolders(items, folders, pathFor, renderItems, { kind, scope = '', archived = false }) {
   const tree = folderTree(items, folders, pathFor);
-  const draw = node => [
+  const draw = (node, parent = '') => [
     node.items.length > 0 && renderItems(node.items),
-    [...node.children].map(([name, child]) => h('details', { class: 'folder', open: true },
-      h('summary', {}, name), draw(child))),
+    [...node.children].map(([name, child]) => {
+      const path = parent ? `${parent}/${name}` : name;
+      const key = JSON.stringify([kind, scope, archived, path]);
+      const summary = h('summary', {}, name);
+      const details = h('details', { class: 'folder', open: state.folderStates[key] ?? true }, summary, draw(child, path));
+      summary.addEventListener('click', event => {
+        event.preventDefault();
+        details.open = !details.open;
+        state.folderStates[key] = details.open;
+        call('folderState', { kind, scope, archived, path, open: details.open }).catch(error => showToast(error.message, true));
+      });
+      return details;
+    }),
   ];
   return draw(tree);
 }
@@ -342,6 +356,7 @@ function scheduleLabel(value) {
 
 function jobPage(workspace) {
   const { jobs, runs, folders, options } = workspace;
+  const jobFolders = folders.filter(item => item.kind === 'job');
   const hasTemplates = options.some(option => !option.archived);
   const jobIds = new Set(jobs.map(job => job.id));
   const shownRuns = runs.filter(run => !run.job_id || jobIds.has(run.job_id));
@@ -367,8 +382,8 @@ function jobPage(workspace) {
       ['С расписанием', jobs.filter(job => job.value.schedule).length],
     ].map(([label, value]) => h('div', { class: 'metric' }, h('small', {}, label), h('strong', {}, number.format(value))))),
     stack(
-      section('Мои выгрузки', null, jobs.length || folders.some(item => item.kind === 'job')
-        ? groupFolders(jobs, folders.filter(item => item.kind === 'job'), job => job.value.folder, jobsTable)
+      section('Мои выгрузки', null, jobs.length || jobFolders.length
+        ? groupFolders(jobs, jobFolders, job => job.value.folder, jobsTable, { kind: 'job' })
         : h('div', { class: 'empty' }, hasTemplates ? 'Создайте выгрузку и выберите источники данных.' : 'Настройщик ещё не открыл доступ к шаблонам.')),
       section('Последние запуски', btn('Журнал', () => { state.page = 'logs'; render(); }, 'ghost compact'),
         shownRuns.length ? runsTable(shownRuns.slice(0, 12)) : h('div', { class: 'empty' }, 'Здесь появится история запусков.')),
@@ -700,26 +715,30 @@ function jobEditor(job) {
 
 function processingPage(workspace) {
   const editor = state.user.role !== 'user';
+  const { processings, folders } = workspace;
+  const processingFolders = folders.filter(item => item.kind === 'processing');
   const supported = workspace.options.some(option => !option.archived);
+  const processingTable = entries => table(['Обработка', 'Область обработки', 'Шаги', 'Действия'], entries.map(processing => {
+    const workbook = processing.scope === 'workbook';
+    const sources = workbook ? processing.sources : [processing];
+    const templateNames = sources.map(source => workspace.options.find(option => option.id === source.templateId)?.name).filter(Boolean);
+    return h('tr', {}, h('td', { class: 'title-cell' }, h('strong', {}, processing.name)),
+      h('td', {}, h('div', {}, workbook ? 'Вся выгрузка' : 'Один источник'), h('small', { class: 'caption' }, [...new Set(templateNames)].join(' · '))),
+      h('td', {}, number.format(processing.steps.length)),
+      h('td', {}, cluster(editor && btn('Изменить', () => processingEditor(processing), 'compact'),
+        editor && btn('Удалить', () => formModal('Удалить обработку', h('p', {}, processing.name), 'Удалить', async () => {
+          await call('deleteProcessing', { processingId: processing.id });
+          await done('Обработка удалена.');
+        }), 'compact danger'),
+        btn('История запусков', () => { state.page = 'logs'; render(); }, 'compact'))));
+  }));
   return [
     header('Обработки', 'Подготовьте данные для Excel или CSV. Обработку можно добавить в новую выгрузку или применить к результату в журнале.',
-      editor && btn('Новая обработка', () => processingEditor(), 'primary', !supported)),
+      editor && cluster(btn('Новая папка', () => createFolder('processing')),
+        btn('Новая обработка', () => processingEditor(), 'primary', !supported))),
     section('Сохранённые обработки', null,
-      workspace.processings.length
-        ? table(['Обработка', 'Область обработки', 'Шаги', 'Действия'], workspace.processings.map(processing => {
-          const workbook = processing.scope === 'workbook';
-          const sources = workbook ? processing.sources : [processing];
-          const templateNames = sources.map(source => workspace.options.find(option => option.id === source.templateId)?.name).filter(Boolean);
-          return h('tr', {}, h('td', { class: 'title-cell' }, h('strong', {}, processing.name)),
-          h('td', {}, h('div', {}, workbook ? 'Вся выгрузка' : 'Один источник'), h('small', { class: 'caption' }, [...new Set(templateNames)].join(' · '))),
-          h('td', {}, number.format(processing.steps.length)),
-          h('td', {}, cluster(editor && btn('Изменить', () => processingEditor(processing), 'compact'),
-            editor && btn('Удалить', () => formModal('Удалить обработку', h('p', {}, processing.name), 'Удалить', async () => {
-              await call('deleteProcessing', { processingId: processing.id });
-              await done('Обработка удалена.');
-            }), 'compact danger'),
-            btn('История запусков', () => { state.page = 'logs'; render(); }, 'compact'))));
-        }))
+      processings.length || processingFolders.length
+        ? groupFolders(processings, processingFolders, item => item.folder ?? '', processingTable, { kind: 'processing' })
         : h('div', { class: 'empty' }, editor && !supported
           ? 'Опубликуйте шаблон запроса, чтобы создать обработку.'
           : 'Сохранённых обработок пока нет.')),
@@ -798,7 +817,7 @@ function templatePage({ connections, templates, folders }) {
         !archived && btn('Папка', () => createFolder('template', selected.id), 'compact'),
         !archived && btn('Экспорт', () => call('pack', { connectionId: selected.id }), 'compact')),
       records.length || visibleFolders.length
-        ? groupFolders(records, visibleFolders, item => item.draft.folder, entries)
+        ? groupFolders(records, visibleFolders, item => item.draft.folder, entries, { kind: 'template', scope: selected.id, archived })
         : h('div', { class: 'empty' }, archived ? 'Архив пуст.' : 'Создайте шаблон для этого подключения.'))),
   ];
 }
