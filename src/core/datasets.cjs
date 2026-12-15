@@ -1,5 +1,5 @@
 const { randomUUID } = require('node:crypto');
-const { createReadStream } = require('node:fs');
+const { constants, createReadStream } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { createInterface } = require('node:readline');
@@ -306,6 +306,25 @@ function dailyName(now) {
   return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map(value => String(value).padStart(2, '0')).join('-');
 }
 
+function exportTime(now) {
+  const date = new Date(now);
+  const pad = value => String(value).padStart(2, '0');
+  const day = [date.getDate(), date.getMonth() + 1, date.getFullYear()].map(pad).join('.');
+  const time = [date.getHours(), date.getMinutes(), date.getSeconds()].map(pad).join('-');
+  return `${day} ${time}`;
+}
+
+function exportLabel(value, maxBytes) {
+  let title = '';
+  let bytes = 0;
+  for (const character of fileName(value)) {
+    bytes += Buffer.byteLength(character);
+    if (bytes > maxBytes) break;
+    title += character;
+  }
+  return title.trimEnd();
+}
+
 function csvCell(value) {
   if (value === null) return '';
   const raw = String(value);
@@ -315,8 +334,10 @@ function csvCell(value) {
 }
 
 async function writeCsv(dir, definitions) {
+  const files = [];
   for (const [index, table] of definitions.entries()) {
-    const filename = path.join(dir, `${String(index + 1).padStart(2, '0')}-${fileName(table.name)}.csv`);
+    const number = String(index + 1).padStart(2, '0');
+    const filename = path.join(dir, `${number}.csv`);
     const file = await fs.open(filename, 'w', 0o600);
     try {
       await file.write(`\ufeff${table.headers.map(csvCell).join(',')}\r\n`);
@@ -333,7 +354,9 @@ async function writeCsv(dir, definitions) {
     } finally {
       await file.close();
     }
+    files.push({ path: filename, suffix: ` — ${number}-${exportLabel(table.name, 64)}.csv` });
   }
+  return files;
 }
 
 function sheetNames(definitions) {
@@ -351,13 +374,14 @@ function sheetNames(definitions) {
   });
 }
 
-async function writeXlsx(dir, name, definitions, rowLimit) {
+async function writeXlsx(dir, definitions, rowLimit) {
   const sheetLabels = sheetNames(definitions);
   const cursors = await Promise.all(definitions.map(table => table.rows.next()));
+  const files = [];
   for (let part = 1; ; part++) {
+    const filename = path.join(dir, `${part}.xlsx`);
     const workbook = new ExcelJS.stream.xlsx.WorkbookWriter({
-      filename: path.join(dir, `${fileName(name)}${part === 1 ? '' : `-${part}`}.xlsx`),
-      useSharedStrings: false, useStyles: false,
+      filename, useSharedStrings: false, useStyles: false,
     });
     try {
       for (const [index, table] of definitions.entries()) {
@@ -382,7 +406,47 @@ async function writeXlsx(dir, name, definitions, rowLimit) {
       await closed;
       throw error;
     }
+    files.push({ path: filename, suffix: part === 1 ? '.xlsx' : ` — часть ${part}.xlsx` });
     if (cursors.every(cursor => cursor.done)) break;
+  }
+  return files;
+}
+
+async function checkExportDirectory(store, directory) {
+  const realDirectory = await fs.realpath(directory);
+  const exports = await fs.realpath(path.join(store.root, 'exports'));
+  const data = await fs.realpath(path.join(store.root, 'data'));
+  const [exportFolder] = path.relative(exports, realDirectory).split(path.sep);
+  const [dataFolder] = path.relative(data, realDirectory).split(path.sep);
+  const managedExport = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}--/i.test(exportFolder);
+  demand(!managedExport && dataFolder.toLowerCase() !== 'runs',
+    'Выберите папку сохранения вне служебных папок запусков. Они очищаются по сроку хранения.');
+}
+
+async function publishFile(source, target) {
+  try {
+    await fs.link(source, target);
+  } catch (error) {
+    if (!['EXDEV', 'EPERM', 'EACCES', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(error.code)) throw error;
+    await fs.copyFile(source, target, constants.COPYFILE_EXCL);
+  }
+}
+
+async function publishFiles(target, name, staged) {
+  for (let attempt = 1; ; attempt++) {
+    const prefix = attempt === 1 ? name : `${name} (${attempt})`;
+    const files = [];
+    try {
+      for (const file of staged) {
+        const filename = prefix + file.suffix;
+        await publishFile(file.path, path.join(target, filename));
+        files.push(filename);
+      }
+      return files;
+    } catch (error) {
+      await Promise.all(files.map(filename => fs.rm(path.join(target, filename), { force: true })));
+      if (error.code !== 'EEXIST') throw error;
+    }
   }
 }
 
@@ -395,22 +459,35 @@ async function exportRun(store, run, format, { rowLimit = XLSX_ROWS, processing,
   const title = processing?.name ?? run.name;
   const definitions = await tables(store, run, processing, sourceIndex);
   demand(definitions.length, 'Доступных таблиц для экспорта нет.');
-  const target = path.join(store.root, 'exports');
-  const temporary = await fs.mkdtemp(path.join(target, '.export-'));
-  const name = `${run.state === 'completed' ? '' : 'ЧАСТИЧНО-'}${fileName(title)}`;
+  const { exportDirectory } = run.snapshot;
+  const target = exportDirectory || path.join(store.root, 'exports');
+  let temporary;
   try {
-    if (format === 'csv') await writeCsv(temporary, definitions);
-    if (format === 'xlsx') await writeXlsx(temporary, name, definitions, rowLimit);
-    await fs.writeFile(path.join(temporary, 'результат.json'), JSON.stringify({
+    if (exportDirectory) await checkExportDirectory(store, exportDirectory);
+    temporary = await fs.mkdtemp(path.join(target, '.export-'));
+    const staged = format === 'csv' ? await writeCsv(temporary, definitions) : await writeXlsx(temporary, definitions, rowLimit);
+    const savedAt = Date.now();
+    const name = `${run.state === 'completed' ? '' : 'ЧАСТИЧНО-'}${exportLabel(title, 120)} ${exportTime(savedAt)}`;
+    const result = path.join(temporary, 'результат.json');
+    await fs.writeFile(result, JSON.stringify({
       id: run.id, name: title, state: run.state, sources,
+      savedAt: new Date(savedAt).toISOString(),
       tables: definitions.map(table => ({ name: table.name, rows: table.rowCount })),
     }, null, 2), { mode: 0o600 });
+    staged.push({ path: result, suffix: ' — результат.json' });
+    if (exportDirectory) return { path: target, files: await publishFiles(target, name, staged), savedAt };
+
+    const files = staged.map(file => name + file.suffix);
+    for (const [index, file] of staged.entries()) await fs.rename(file.path, path.join(temporary, files[index]));
     const dir = path.join(target, `${run.id}--${name}-${format}-${randomUUID().slice(0, 8)}`);
     await fs.rename(temporary, dir);
-    return dir;
+    return { path: dir, files, savedAt };
+  } catch (error) {
+    if (error.code) throw new InputError(`Не удалось сохранить файлы в папку «${target}» (${error.code}).`);
+    throw error;
   } finally {
     for (const table of definitions) await table.rows.return();
-    await fs.rm(temporary, { recursive: true, force: true });
+    if (temporary) await fs.rm(temporary, { recursive: true, force: true }).catch(() => {});
   }
 }
 

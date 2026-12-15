@@ -49,10 +49,11 @@ port.on('message', async ({ data }) => {
         latest.progress.processingExports ??= {};
         const key = processing.scope === 'workbook' ? 'workbook' : sourceIndex;
         latest.progress.processingExports[`${key}:${processing.id}`] = {
-          name: processing.name, path: output, format: data.format, finishedAt: Date.now(),
+          name: processing.name, path: output.path, files: output.files, format: data.format, finishedAt: output.savedAt,
         };
       } else {
-        latest.progress.exportPath = output;
+        latest.progress.exportPath = output.path;
+        latest.progress.exportFiles = output.files;
         delete latest.progress.exportError;
       }
       store.updateRun(runId, latest.state, latest.progress);

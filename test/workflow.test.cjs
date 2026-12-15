@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const ExcelJS = require('exceljs');
-const { exportRun, logTail, previewProcessing, runLog, sample, writePage } = require('../src/core/datasets.cjs');
+const { exportRun, logTail, previewProcessing, prune, runLog, sample, writePage } = require('../src/core/datasets.cjs');
 const { parseJson, stringify } = require('../src/core/json.cjs');
 const { LimitScheduler } = require('../src/core/limits.cjs');
 const { batches, inputValues, requestFor, validateConnection, validateTemplate } = require('../src/core/model.cjs');
@@ -64,6 +64,12 @@ async function fixture(t, handler) {
   const limiter = new LimitScheduler({ wait, now: () => clock });
   return { store, service, user, requests,
     run: (runId, options) => executeRun(store, runId, service.credentials(runId), { limiter, wait, ...options }) };
+}
+
+function savedFile(directory, files, suffix) {
+  const filename = files.find(name => name.endsWith(suffix));
+  assert.ok(filename, `Ожидался файл с окончанием «${suffix}».`);
+  return path.join(directory, filename);
 }
 
 test('три шаблона работают через HTTP, разбивают период и список, сохраняют страницы и XLSX', async t => {
@@ -128,10 +134,92 @@ test('три шаблона работают через HTTP, разбивают
   assert.equal(workbook.worksheets[0].getCell('A2').value, '9223372036854775806');
   assert.equal(workbook.worksheets[1].getCell('A2').value, '9223372036854775805');
   const split = await exportRun(store, run, 'xlsx', { rowLimit: 2 });
-  assert.equal((await fs.readdir(split)).filter(filename => filename.endsWith('.xlsx')).length, 2);
+  assert.equal((await fs.readdir(split.path)).filter(filename => filename.endsWith('.xlsx')).length, 2);
   const csv = await exportRun(store, run, 'csv');
-  assert.match(await fs.readFile(path.join(csv, '01-Сборочные задания FBS.csv'), 'utf8'), /9223372036854775806/);
+  assert.match(await fs.readFile(savedFile(csv.path, csv.files, '01-Сборочные задания FBS.csv'), 'utf8'), /9223372036854775806/);
   assert.doesNotMatch(await logTail(runLog(store, runId)), /fixture-(token|key|clientId)/);
+});
+
+test('выгрузки сохраняют свои папки, датируют файлы и уживаются в общем каталоге', async t => {
+  const now = new Date(2026, 11, 4, 14, 5, 55).valueOf();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const fx = await fixture(t, request => ({
+    body: request.url.searchParams.get('next') === '0' ? '{"next":1,"orders":[{"id":123}]}' : '{"next":0,"orders":[]}',
+  }));
+  const { service, store, user, requests } = fx;
+  const shared = path.join(store.root, 'exports', 'Общий архив');
+  const other = path.join(store.root, 'Заказы');
+  await Promise.all([fs.mkdir(shared), fs.mkdir(other)]);
+  const name = 'Статусы сборочных заданий FBS';
+  const spec = { name, folder: 'WB / Заказы', format: 'xlsx', entries: [{ templateId: 'wb-orders' }] };
+  const first = service.saveJob(user, { ...spec, exportDirectory: shared });
+  const second = service.saveJob(user, { ...spec, format: 'csv', exportDirectory: shared,
+    schedule: { days: [new Date(now).getDay()], time: '14:05' } });
+
+  const runId = service.createRun(user, { kind: 'job', jobId: first });
+  service.saveJob(user, { ...spec, id: first, exportDirectory: other });
+  assert.equal(store.job(first).value.exportDirectory, other);
+  assert.equal(store.job(second).value.exportDirectory, shared);
+  const scheduled = [];
+  store.scheduleJob(second, now - 60_000, null, null);
+  await service.startScheduled(now, id => scheduled.push(id));
+  assert.equal(scheduled.length, 1);
+  assert.equal(store.run(scheduled[0]).job_id, second);
+
+  await fx.run(runId);
+  const base = `${name} 04.12.2026 14-05-55`;
+  const run = store.run(runId);
+  assert.equal(run.progress.exportPath, shared);
+  assert.deepEqual(run.progress.exportFiles, [`${base}.xlsx`, `${base} — результат.json`]);
+  const meta = JSON.parse(await fs.readFile(savedFile(shared, run.progress.exportFiles, ' — результат.json'), 'utf8'));
+  assert.equal(meta.savedAt, new Date(now).toISOString());
+  assert.equal(meta.id, runId);
+
+  await fx.run(scheduled[0]);
+  const automatic = store.run(scheduled[0]);
+  assert.equal(automatic.progress.exportPath, shared);
+  assert.deepEqual(automatic.progress.exportFiles, [`${base} (2) — 01-Сборочные задания FBS.csv`, `${base} (2) — результат.json`]);
+  assert.deepEqual((await fs.readdir(shared)).sort(), [...run.progress.exportFiles, ...automatic.progress.exportFiles].sort());
+
+  const moved = service.createRun(user, { kind: 'job', jobId: first });
+  await fx.run(moved);
+  assert.equal(store.run(moved).progress.exportPath, other);
+  const requestCount = requests.length;
+  const [copy1, copy2] = await Promise.all([exportRun(store, run, 'xlsx'), exportRun(store, run, 'xlsx')]);
+  assert.equal(requests.length, requestCount);
+  assert.equal(copy1.path, shared);
+  assert.equal(copy2.path, shared);
+  assert.deepEqual([copy1.files[0], copy2.files[0]].sort(), [`${base} (3).xlsx`, `${base} (4).xlsx`]);
+  const saved = [...run.progress.exportFiles, ...automatic.progress.exportFiles, ...copy1.files, ...copy2.files].sort();
+  assert.deepEqual((await fs.readdir(shared)).sort(), saved);
+  await prune(store, now + 91 * 86_400_000);
+  assert.equal(store.run(runId), null);
+  assert.deepEqual((await fs.readdir(shared)).sort(), saved);
+});
+
+test('ошибка папки сохранения оставляет строки доступными для повторного экспорта', async t => {
+  const fx = await fixture(t, () => ({ body: '{"next":0,"orders":[]}' }));
+  const { service, store, user } = fx;
+  const spec = { name: 'Поставки', format: 'csv', entries: [{ templateId: 'wb-orders' }] };
+  assert.throws(() => service.saveJob(user, { ...spec, exportDirectory: 'отчёты' }), /полный путь/);
+  const destination = path.join(store.root, 'Отчёты');
+  const jobId = service.saveJob(user, { ...spec, exportDirectory: destination });
+  const runId = service.createRun(user, { kind: 'job', jobId });
+  await fx.run(runId);
+  const run = store.run(runId);
+  assert.equal(run.state, 'completed');
+  assert.ok(run.progress.exportError.includes(destination));
+  assert.equal(run.progress.exportPath, undefined);
+  assert.deepEqual(await fs.readdir(path.join(store.root, 'exports')), []);
+  await fs.mkdir(destination);
+  const saved = await exportRun(store, run, 'csv');
+  assert.equal(saved.path, destination);
+  assert.equal(saved.files.length, 2);
+
+  service.saveJob(user, { ...spec, id: jobId, exportDirectory: '' });
+  const defaultRun = service.createRun(user, { kind: 'job', jobId });
+  await fx.run(defaultRun);
+  assert.equal(path.dirname(store.run(defaultRun).progress.exportPath), path.join(store.root, 'exports'));
 });
 
 test('сетевой журнал сохраняет адрес, метод и причину сбоя без значений параметров и ключей', async t => {
@@ -260,7 +348,7 @@ test('прогресс показывает остаток в ожидании �
   const summary = service.runSummary(user, runId);
   assert.equal(summary.finished_at, run.finished_at);
   assert.equal(service.workspace(user).runs.find(item => item.id === runId).finished_at, run.finished_at);
-  const csv = await fs.readFile(path.join(run.progress.exportPath, '01-Артикулы.csv'), 'utf8');
+  const csv = await fs.readFile(savedFile(run.progress.exportPath, run.progress.exportFiles, '01-Артикулы.csv'), 'utf8');
   assert.equal(csv, '\ufeffID\r\n1\r\n3\r\n');
   store.updateRun(runId, run.state, { ...run.progress, exportPath: 'другой экспорт' }, run.finished_at + 1000);
   assert.equal(store.run(runId).finished_at, run.finished_at);
@@ -470,11 +558,10 @@ test('обработка воронки разворачивает период�
   const output = await exportRun(store, raw, 'xlsx', variant);
   assert.equal(fx.requests.length, 1);
   assert.ok(await fs.stat(raw.progress.exportPath));
-  const meta = JSON.parse(await fs.readFile(path.join(output, 'результат.json'), 'utf8'));
+  const meta = JSON.parse(await fs.readFile(savedFile(output.path, output.files, ' — результат.json'), 'utf8'));
   assert.deepEqual(meta.tables, [{ name: 'Разворот воронки', rows: 3 }]);
   const workbook = new ExcelJS.Workbook();
-  const filename = (await fs.readdir(output)).find(name => name.endsWith('.xlsx'));
-  await workbook.xlsx.readFile(path.join(output, filename));
+  await workbook.xlsx.readFile(savedFile(output.path, output.files, '.xlsx'));
   const sheet = workbook.worksheets[0];
   assert.deepEqual(sheet.getRow(1).values.slice(1), FUNNEL_COLUMNS.map(column => column.name));
   assert.equal(sheet.rowCount, 4);
@@ -497,7 +584,7 @@ test('обработка воронки разворачивает период�
   await fx.run(processedId);
   const processed = store.run(processedId);
   assert.equal(processed.state, 'completed');
-  const info = JSON.parse(await fs.readFile(path.join(processed.progress.exportPath, 'результат.json'), 'utf8'));
+  const info = JSON.parse(await fs.readFile(savedFile(processed.progress.exportPath, processed.progress.exportFiles, ' — результат.json'), 'utf8'));
   assert.deepEqual(info.tables, [
     { name: 'Разворот воронки', rows: 3 }, { name: 'Исходная статистика', rows: 2 },
   ]);
@@ -572,7 +659,7 @@ test('цепочка WB обновляет состав кампаний и от
   assert.deepEqual(requests.slice(3).map(request => parseJson(request.body).items.length), [100, 2]);
   const expected = ids.flatMap(advertId => productIds.map(nmId => `{"advertId":${advertId},"nmId":${nmId}}`));
   assert.deepEqual(requests.slice(3).flatMap(request => parseJson(request.body).items.map(item => stringify(item))), expected);
-  const result = JSON.parse(await fs.readFile(path.join(first.progress.exportPath, 'результат.json'), 'utf8'));
+  const result = JSON.parse(await fs.readFile(savedFile(first.progress.exportPath, first.progress.exportFiles, ' — результат.json'), 'utf8'));
   assert.equal(result.tables.length, 1);
   assert.equal(result.tables[0].rows, 102);
   assert.deepEqual(Object.keys(result.sources), ['0']);
@@ -704,6 +791,8 @@ test('статистика WB Медиа передаёт корневой ма�
 });
 
 test('fullstats отбирает статусы до разворота кампаний и делит ID и даты', async t => {
+  const date = new Date(2026, 10, 2, 12).getTime();
+  t.mock.timers.enable({ apis: ['Date'], now: date });
   const listPath = '/adv/v1/promotion/count';
   const statsPath = '/adv/v3/fullstats';
   const ids = Array.from({ length: 51 }, (_, index) => index + 1);
@@ -744,7 +833,6 @@ test('fullstats отбирает статусы до разворота камп
   service.publish(user, templateId);
   const jobId = service.saveJob(user, { name: 'Статистика', format: 'xlsx', entries: [{ templateId,
     values: '{"beginDate":{"daysFromRun":-32},"endDate":"2026-11-02"}' }] });
-  const date = new Date(2026, 10, 2, 12).getTime();
   const runId = service.createRun(user, { kind: 'job', jobId }, date);
   await fx.run(runId);
   assert.deepEqual(requests.map(({ url }) => url.pathname), [listPath, statsPath, statsPath, statsPath, statsPath]);
@@ -883,7 +971,7 @@ test('«Свод РК» объединяет три запроса и сумми
   const requestCount = requests.length;
   const exportedAgain = await exportRun(store, run, 'xlsx');
   const reopened = new ExcelJS.Workbook();
-  await reopened.xlsx.readFile(path.join(exportedAgain, files.find(filename => filename.endsWith('.xlsx'))));
+  await reopened.xlsx.readFile(savedFile(exportedAgain.path, exportedAgain.files, '.xlsx'));
   assert.deepEqual(reopened.getWorksheet('Свод РК').getSheetValues(), book.getWorksheet('Свод РК').getSheetValues());
   assert.equal(requests.length, requestCount);
 });
@@ -953,7 +1041,7 @@ test('обработка всей выгрузки соединяет сохра
   const override = service.processingFromRun(user, run, { workbook: true, processingId });
   const output = await exportRun(store, run, 'xlsx', override);
   const book = new ExcelJS.Workbook();
-  await book.xlsx.readFile(path.join(output, 'Свод продаж.xlsx'));
+  await book.xlsx.readFile(savedFile(output.path, output.files, '.xlsx'));
   assert.deepEqual(book.worksheets.map(sheet => sheet.name), ['Заказы', 'Итоги продаж']);
   assert.equal(book.worksheets[0].getCell('A2').value, longId);
   const rows = book.getWorksheet('Итоги продаж').getSheetValues().slice(2).map(row => [row[1] ?? null, ...row.slice(2)]);
@@ -1002,7 +1090,7 @@ test('отгрузки Маркета получают список магази
   for (const request of requests.slice(1)) {
     assert.deepEqual(JSON.parse(request.body), { dateFrom: '2026-11-25', dateTo: '2026-11-25' });
   }
-  const csv = await fs.readFile(path.join(run.progress.exportPath, '01-Отгрузки всех магазинов.csv'), 'utf8');
+  const csv = await fs.readFile(savedFile(run.progress.exportPath, run.progress.exportFiles, '01-Отгрузки всех магазинов.csv'), 'utf8');
   assert.deepEqual(csv.trim().split('\r\n'), ['ID магазина', '41', '41', largeId]);
 
   const limiter = new LimitScheduler();
@@ -1080,10 +1168,10 @@ test('обработка кластеров разворачивает dailyStat
   const stored = store.run(runId);
   const result = await exportRun(store, stored, 'xlsx', service.processingFromRun(user, stored, { source: 0, processingId }));
   assert.equal(requests.length, 3);
-  const meta = JSON.parse(await fs.readFile(path.join(result, 'результат.json'), 'utf8'));
+  const meta = JSON.parse(await fs.readFile(savedFile(result.path, result.files, ' — результат.json'), 'utf8'));
   assert.deepEqual(meta.tables, [{ name: 'Кластеры по дням', rows: 3 }]);
   const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.readFile(path.join(result, 'Кластеры по дням.xlsx'));
+  await workbook.xlsx.readFile(savedFile(result.path, result.files, '.xlsx'));
   const [sheet] = workbook.worksheets;
   assert.equal(sheet.rowCount, 4);
   assert.deepEqual(sheet.getRow(1).values.slice(1), CLUSTERS_COLUMNS.map(column => column.name));
@@ -1245,7 +1333,7 @@ test('редактируемые шаги показывают счётчики,
   assert.deepEqual(JSON.parse(result.output.samples[0]), { 'Номер': '9223372036854775807', 'Количество': 0 });
   const saved = service.saveProcessing(user, config);
   const output = await exportRun(store, run, 'csv', service.processingFromRun(user, run, { processingId: saved, source: 0 }));
-  const report = JSON.parse(await fs.readFile(path.join(output, 'результат.json'), 'utf8'));
+  const report = JSON.parse(await fs.readFile(savedFile(output.path, output.files, ' — результат.json'), 'utf8'));
   assert.equal(report.tables[0].rows, 1);
 
   const strict = service.processingPreview(user, { ...config, steps: config.steps.map(step => ({ ...step, onError: 'stop' })) });

@@ -249,6 +249,13 @@ async function actions(action, value) {
       return service.saveFolderState(user, value);
     case 'job':
       return service.saveJob(user, value);
+    case 'chooseExportDirectory': {
+      const defaultPath = typeof value.path === 'string' && path.isAbsolute(value.path) ? value.path : path.join(root, 'exports');
+      const opened = await dialog.showOpenDialog(window, {
+        title: 'Папка сохранения выгрузки', defaultPath, properties: ['openDirectory'],
+      });
+      return opened.canceled ? null : opened.filePaths[0];
+    }
     case 'deleteJob':
       return service.deleteJob(user, value.jobId);
     case 'processing':
@@ -298,10 +305,16 @@ async function actions(action, value) {
     case 'openOutput': {
       const run = service.getRun(user, value.runId);
       const output = value.processingId
-        ? run.progress.processingExports?.[`${value.workbook === true ? 'workbook' : value.source}:${id(value.processingId)}`]?.path
-        : run.progress.exportPath;
-      demand(output, 'Для этого результата ещё нет файлов экспорта.');
-      demand(!await shell.openPath(output), 'Не удалось открыть папку экспорта.');
+        ? run.progress.processingExports?.[`${value.workbook === true ? 'workbook' : value.source}:${id(value.processingId)}`]
+        : { path: run.progress.exportPath, files: run.progress.exportFiles };
+      demand(output?.path, 'Для этого результата ещё нет файлов экспорта.');
+      if (value.file === undefined) {
+        demand(!await shell.openPath(output.path), 'Не удалось открыть папку экспорта.');
+      } else {
+        demand(typeof value.file === 'string' && path.basename(value.file) === value.file && output.files?.includes(value.file),
+          'Выберите файл этого экспорта.');
+        demand(!await shell.openPath(path.join(output.path, value.file)), 'Не удалось открыть файл экспорта.');
+      }
       return null;
     }
     case 'pin': {

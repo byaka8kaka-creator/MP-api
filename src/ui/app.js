@@ -649,6 +649,11 @@ function jobEditor(job) {
   const { options, processings, folders } = state.workspace;
   const name = input(job?.name, { required: true, maxlength: 160 });
   const folder = input(job?.folder, { maxlength: 250, placeholder: 'Рабочие / Заказы' });
+  const exportDirectory = input(job?.exportDirectory, { placeholder: 'Папка exports приложения' });
+  const chooseDirectory = btn('Выбрать папку', async () => {
+    const selected = await call('chooseExportDirectory', { path: exportDirectory.value });
+    if (selected !== null) exportDirectory.value = selected;
+  }, 'compact');
   const format = select([['xlsx', 'Excel (.xlsx)'], ['csv', 'CSV']], job?.format ?? 'xlsx');
   const workbookChoices = processings.filter(item => item.scope === 'workbook');
   const workbookModes = [['', 'Без общей обработки'], ...workbookChoices.map(item => [item.id, item.name])];
@@ -700,11 +705,12 @@ function jobEditor(job) {
   for (const entry of job?.entries ?? [null]) add(entry);
   formModal(job ? 'Настройка выгрузки' : 'Новая выгрузка', [
     fields(field('Название', name), field('Папка', folder), field('Формат файлов', format)),
+    field('Папка сохранения', exportDirectory, 'При пустом поле используется папка exports приложения.', chooseDirectory),
     field('Обработка всей выгрузки', workbook, 'Добавьте указанные в обработке источники. Она строит выбранные в ней листы из сохранённых ответов API.'),
     enabled.label, schedule, h('h3', {}, 'Источники'), sourceList,
     cluster(btn('Добавить источник', () => add(), 'compact')),
   ], 'Сохранить', async () => {
-    await call('job', { id: job?.id, name: name.value, folder: folder.value, format: format.value,
+    await call('job', { id: job?.id, name: name.value, folder: folder.value, format: format.value, exportDirectory: exportDirectory.value,
       ...(workbook.value === 'legacyCampaign' ? { campaignReport: true } : { workbookProcessingId: workbook.value || undefined }),
       entries: sources.map(item => item.value()),
       schedule: enabled.control.checked ? { days: days.filter(([, item]) => item.control.checked).map(([day]) => day), time: scheduledTime.value } : null,
@@ -1084,9 +1090,17 @@ async function runDetails(runId, expectedView) {
   const overview = stack();
   const workbookChoices = state.workspace.processings.filter(item => run.workbookChoices.includes(item.id));
   const savedOutputs = Object.entries(run.progress.processingExports ?? {});
-  const outputLink = ([key, output], source, workbook = false) => cluster(h('small', { class: 'caption' },
-    [output.name, output.format.toUpperCase(), output.finishedAt && `Готово ${runTime(output.finishedAt)}`].filter(Boolean).join(' · ')),
-    btn('Открыть обработанные файлы', () => call('openOutput', { runId, source, workbook, processingId: key.split(':')[1] }), 'compact'));
+  const outputFiles = (files, context) => files?.length > 0 && h('details', { class: 'fold' },
+    h('summary', {}, 'Файлы выгрузки'),
+    stack(files.map(file => h('div', { class: 'field-action' }, h('small', { class: 'mono' }, file),
+      btn('Открыть', () => call('openOutput', { runId, ...context, file }), 'compact')))));
+  const outputLink = ([key, output], source, workbook = false) => {
+    const context = { source, workbook, processingId: key.split(':')[1] };
+    return stack(cluster(h('small', { class: 'caption' },
+      [output.name, output.format.toUpperCase(), output.finishedAt && `Готово ${runTime(output.finishedAt)}`].filter(Boolean).join(' · ')),
+      btn('Открыть обработанные файлы', () => call('openOutput', { runId, ...context }), 'compact')),
+    outputFiles(output.files, context));
+  };
   const sourceHeaders = run.sources.map(() => h('div'));
   const results = run.sources.map((source, index) => {
     const progress = run.progress.sources?.[index] ?? {};
@@ -1136,6 +1150,7 @@ async function runDetails(runId, expectedView) {
     overview,
     run.progress.error && h('p', { class: 'notice error' }, run.progress.error),
     run.progress.exportError && h('p', { class: 'notice error' }, run.progress.exportError),
+    outputFiles(run.progress.exportFiles),
     run.workbookProcessingName && h('p', { class: 'caption' }, `Обработка всей выгрузки · ${run.workbookProcessingName}`),
     savedOutputs.filter(([key]) => key.startsWith('workbook:')).map(output => outputLink(output, undefined, true)),
     results,

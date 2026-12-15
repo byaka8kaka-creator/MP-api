@@ -414,7 +414,9 @@ async function executeRun(store, runId, secrets, {
       run.progress.exporting = true;
       update('running');
       try {
-        run.progress.exportPath = await exportRun(store, { ...run, state }, run.snapshot.format);
+        const output = await exportRun(store, { ...run, state }, run.snapshot.format);
+        run.progress.exportPath = output.path;
+        run.progress.exportFiles = output.files;
       } catch (error) {
         run.progress.exportError = problem(error);
       } finally {

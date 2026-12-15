@@ -562,8 +562,12 @@ class Service {
     const { sources } = this.planSources(owner, entries, false, new Date());
     demand(['xlsx', 'csv'].includes(value.format), 'Выберите XLSX или CSV.');
     const schedule = validateSchedule(value.schedule);
+    const exportDirectory = value.exportDirectory ?? existing?.value.exportDirectory ?? '';
+    demand(typeof exportDirectory === 'string' &&
+      (!exportDirectory || path.isAbsolute(exportDirectory) && !exportDirectory.includes('\0')), 'Укажите полный путь к папке сохранения.');
     const job = { id: jobId, name: text(value.name, 'название выгрузки'), folder: folder(value.folder),
-      entries, format: value.format, schedule };
+      entries, format: value.format, schedule,
+      ...(exportDirectory ? { exportDirectory: path.resolve(exportDirectory) } : {}) };
     let createdProcessing;
     if (value.workbookProcessingId) {
       const processing = this.workbookFor(owner, value.workbookProcessingId);
@@ -597,6 +601,7 @@ class Service {
       demand(job && job.deleted_at === null && safeToSee(user, job.owner), 'Выгрузка недоступна.');
       const actor = this.store.user(job.owner);
       const snapshot = { format: job.value.format, ...this.planSources(actor, job.value.entries, false, runDay),
+        exportDirectory: job.value.exportDirectory,
         scheduledFor: value.scheduledFor ?? null };
       if (job.value.workbookProcessingId) {
         const processing = this.workbookFor(actor, job.value.workbookProcessingId);
