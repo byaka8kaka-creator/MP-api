@@ -178,7 +178,8 @@ function processingEditor(saved) {
   const template = select(choices.map(item => [item.id, `${item.connection} · ${item.name}`]), saved?.templateId);
   template.disabled = Boolean(saved);
   const templateField = field('Шаблон запроса', template);
-  const getDefaults = () => choices.find(item => item.id === template.value).processingDefaults;
+  const getDefaults = () => choices.find(item => item.id === template.value)?.processingDefaults ??
+    { name: 'Новая обработка', steps: [], columns: [] };
   let defaults = getDefaults();
   const name = input(saved?.name ?? defaults.name, { required: true, maxlength: 160 });
   const folder = input(saved?.folder, { placeholder: 'Реклама / Своды', maxlength: 250 });
@@ -189,7 +190,7 @@ function processingEditor(saved) {
   let builder;
   let mode = 'steps';
   const useSteps = value => {
-    builder = isWorkbook() ? workbookBuilder(value, choices) : processingBuilder(value, template.value);
+    builder = isWorkbook() ? workbookBuilder(value, choices, saved?.id, loadRuns) : processingBuilder(value, template.value);
     mode = 'steps';
     pane.replaceChildren(builder.node);
   };
@@ -257,7 +258,7 @@ function processingEditor(saved) {
     result.replaceChildren();
     try {
       const workbook = isWorkbook();
-      const runs = await call('processingRuns', workbook ? { sourcesJson: pretty(recipe().sources) } : { templateId: template.value });
+      const runs = await call('processingRuns', workbook ? { processingId: saved?.id, sourcesJson: pretty(recipe().sources) } : { templateId: template.value });
       if (generation !== loadRequest) return;
       candidates = runs;
       runSelect.append(...runs.map((run, index) => h('option', { value: index + 1 },

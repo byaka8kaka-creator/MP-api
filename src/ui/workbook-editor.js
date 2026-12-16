@@ -96,16 +96,68 @@ function workbookStepControls(step, dataset, lookup) {
   }
 }
 
-function workbookBuilder(recipe, choices) {
+function workbookSourceChoices(templates, processings, currentId) {
+  return [
+    ...templates.map(template => ({ template, ref: { templateId: template.id },
+      name: template.archived ? `${template.name} (архив)` : template.name,
+      trail: ['Шаблоны запросов', template.connection, ...(template.folder ?? '').split('/').filter(Boolean)] })),
+    ...processings.filter(item => item.id !== currentId).flatMap(processing => {
+      const sheets = processing.scope === 'workbook' ? processing.sheets : [{ id: 'result', name: 'Результат' }];
+      const trail = ['Обработки', ...(processing.folder ?? '').split('/').filter(Boolean), processing.name];
+      return sheets.map(sheet => ({ trail, name: sheet.name, processing,
+        ref: { processingId: processing.id, sheetId: sheet.id } }));
+    }),
+  ].map(item => ({ ...item, path: [...item.trail, item.name].filter(Boolean).join(' / ') }));
+}
+
+function chooseWorkbookSource(choices, selected, control, onSelect) {
+  const titleId = `source-picker-${++fieldCount}`;
+  const search = input('', { type: 'search', autofocus: true, placeholder: 'Подключение, папка, шаблон, обработка или лист' });
+  const list = h('div', { class: 'field-options source-tree' });
+  const status = h('p', { class: 'caption', 'aria-live': 'polite' });
+  const panel = h('dialog', { class: 'field-picker', 'aria-labelledby': titleId },
+    h('div', { class: 'dialog-head' }, h('h2', { id: titleId }, 'Выбор источника'),
+      btn('Закрыть', () => panel.close(), 'compact ghost')),
+    h('div', { class: 'dialog-body' }, field('Поиск источника', search), list, status));
+
+  function show() {
+    const query = search.value.trim().toLocaleLowerCase('ru');
+    const matches = choices.filter(item => item.path.toLocaleLowerCase('ru').includes(query));
+    const tree = folderTree(matches, [], item => item.trail.filter(Boolean));
+    const draw = (node, trail = []) => [
+      ...[...node.children].map(([name, child]) => {
+        const path = [...trail, name];
+        const containsSelection = path.every((part, index) => part === selected?.trail[index]);
+        return h('details', { open: Boolean(query) || path.length === 1 || containsSelection },
+          h('summary', {}, name), h('div', { class: 'source-tree-children' }, draw(child, path)));
+      }),
+      ...node.items.map(item => h('button', { type: 'button', class: 'field-option', 'aria-pressed': String(item === selected),
+        onclick: () => { onSelect(item); panel.close(); } }, item.name)),
+    ];
+    list.replaceChildren(...draw(tree));
+    status.textContent = matches.length ? '' : query ? 'Источников по этому запросу нет.' : 'Нет доступных источников.';
+  }
+  panel.addEventListener('close', () => {
+    panel.remove();
+    if (control.isConnected) control.focus({ preventScroll: true });
+  }, { once: true });
+  search.addEventListener('input', show);
+  show();
+  document.body.append(panel);
+  panel.showModal();
+}
+
+function workbookBuilder(recipe, templates, currentId, onSourcesChanged) {
   const datasetOptions = h('datalist', { id: `dataset-names-${++fieldCount}` });
   const dataset = value => input(value, { list: datasetOptions.id, placeholder: 'source1' });
   const datasetName = (value = '') => input(value, { 'data-dataset-name': '', placeholder: 'brandMetrics' });
-  const choicesList = choices.map(item => [item.id, [item.connection, item.folder, item.name].filter(Boolean).join(' · ')]);
+  const choices = workbookSourceChoices(templates, state.workspace.processings, currentId);
   const load = (before, selection, alias) => call('processingFields', {
     sources: sources.value(), steps: steps.value({ before, fieldsOnly: true }), selection, alias,
   });
 
   const sheets = processingList(recipe.sheets, (sheet, open) => {
+    const id = sheet.id ?? crypto.randomUUID();
     const name = input(sheet.name);
     const from = dataset(sheet.input);
     const expand = checkbox('Развернуть массив на листе', sheet.expand !== undefined);
@@ -124,33 +176,58 @@ function workbookBuilder(recipe, choices) {
     return { title: 'Лист', summary, summarySuffix: suffix,
       node: h('details', { open }, summary, stack(fields(field('Название листа', name), field('Набор для листа', from)),
         expand.label, expansion, h('details', { class: 'fold recipe-columns' }, h('summary', {}, 'Колонки листа'), columns.node))),
-      value: () => ({ name: name.value, input: from.value, columns: columns.value(),
+      value: () => ({ id, name: name.value, input: from.value, columns: columns.value(),
         ...(expand.control.checked ? { expand: path.value, separate: separate.control.checked } : {}) }) };
   }, () => ({ name: 'Результат', columns: [{ path: '$', name: 'Запись' }] }), 'Добавить лист');
   const sheetsFold = h('details', { class: 'fold' }, h('summary', {}, 'Листы результата'), sheets.node);
 
   const sources = processingList(recipe.sources, source => {
     const alias = datasetName(source.alias);
-    const template = select([['', 'Выберите шаблон'], ...choicesList], source.templateId ?? '');
+    const matching = choices.filter(item => source.processingId
+      ? item.ref.processingId === source.processingId && (source.sheetId === undefined || item.ref.sheetId === source.sheetId)
+      : item.ref.templateId && item.ref.templateId === source.templateId);
+    let selected = matching.length === 1 ? matching[0] : undefined;
+    const previous = source.processingId ? { processingId: source.processingId, sheetId: source.sheetId }
+      : { templateId: source.templateId ?? '' };
+    const sourcePath = h('small', { class: 'caption source-path', 'aria-live': 'polite' });
     const occurrence = input(source.occurrence === undefined ? '' : JSON.stringify(source.occurrence), { type: 'number', min: 1, max: 30 });
+    const occurrenceField = field('Номер источника с этим шаблоном', occurrence, 'Заполните, если один шаблон используется в выгрузке несколько раз.');
     const allRows = checkbox('Читать все строки, включая дубли из разных ответов', source.allRows);
     const request = processingList(source.requestFields ?? [], item => workbookFields(item, [
       ['path', 'Имя или путь к параметру формы', 'beginDate'], ['name', 'Имя поля внутри request', 'beginDate'],
     ]), () => ({}), 'Добавить поле запроса');
     const importSheets = btn('Добавить листы этого шаблона', () => {
-      const selected = choices.find(item => item.id === template.value);
-      if (!selected || !alias.value) throw new Error('Выберите шаблон и введите имя набора.');
-      const response = selected.sheetDefaults;
+      if (!selected?.template || !alias.value) throw new Error('Выберите шаблон и введите имя набора.');
+      const { name, sheetDefaults: response } = selected.template;
       const columns = items => items.length ? items : [{ path: '$', name: 'Запись' }];
-      sheets.append([{ name: selected.name, input: alias.value, columns: columns(response.columns), expand: response.expand },
+      sheets.append([{ name, input: alias.value, columns: columns(response.columns), expand: response.expand },
         ...response.tables.map(table => ({ name: table.name, input: alias.value, columns: columns(table.columns), expand: table.path, separate: true }))], false);
       sheetsFold.open = true;
     }, 'compact');
-    return { node: stack(fields(field('Имя набора', alias), field('Опубликованный шаблон', template)),
-      field('Номер источника с этим шаблоном', occurrence, 'Заполните, если один шаблон используется в выгрузке несколько раз.'),
-      allRows.label, h('details', { class: 'fold' }, h('summary', {}, 'Поля из параметров запроса'), request.node), cluster(importSheets)),
-    value: () => ({ alias: alias.value, templateId: template.value, allRows: allRows.control.checked,
-      requestFields: request.value(), ...(occurrence.value ? { occurrence: occurrence.valueAsNumber } : {}) }) };
+    const templateSettings = stack(allRows.label,
+      h('details', { class: 'fold' }, h('summary', {}, 'Поля из параметров запроса'), request.node), cluster(importSheets));
+    function showSelection() {
+      sourcePath.textContent = selected?.path ?? (source.processingId || source.templateId ? 'Сохранённый источник недоступен.' : 'Источник ещё не выбран.');
+      occurrenceField.hidden = !selected || selected.processing?.scope === 'workbook';
+      templateSettings.hidden = !selected?.template;
+    }
+    const pick = btn('Выбрать источник', () => chooseWorkbookSource(choices, selected, pick, item => {
+      selected = item;
+      showSelection();
+      onSourcesChanged();
+    }), 'compact');
+    pick.setAttribute('aria-haspopup', 'dialog');
+    alias.addEventListener('change', onSourcesChanged);
+    occurrence.addEventListener('change', onSourcesChanged);
+    showSelection();
+    return { node: stack(fields(field('Имя набора', alias), h('div', { class: 'field' },
+      h('span', {}, 'Источник данных'), sourcePath, cluster(pick))), occurrenceField, templateSettings),
+    value: () => {
+      const ref = selected?.ref ?? previous;
+      return { alias: alias.value, ...ref,
+        ...(ref.templateId !== undefined ? { allRows: allRows.control.checked, requestFields: request.value() } : {}),
+        ...(occurrence.value && selected?.processing?.scope !== 'workbook' ? { occurrence: occurrence.valueAsNumber } : {}) };
+    } };
   }, () => ({}), 'Добавить источник');
 
   const stepType = select(Object.entries({ ...stepNames, ...workbookStepNames }));

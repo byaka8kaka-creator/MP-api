@@ -1,15 +1,16 @@
 const { randomUUID } = require('node:crypto');
-const { constants, createReadStream } = require('node:fs');
+const { constants, createReadStream, createWriteStream } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { createInterface } = require('node:readline');
-const { finished } = require('node:stream/promises');
+const { finished, pipeline } = require('node:stream/promises');
 const ExcelJS = require('exceljs');
 const { InputError, get, inferShape, isLosslessNumber, object, parseJson, publicValue, scalarText, stringify } = require('./json.cjs');
 const { batches, demand } = require('./model.cjs');
 const { processingRows, processingSteps, recordSample } = require('./processings.cjs');
 const { campaignColumns, campaignLookups, campaignRows, campaignSummaryRows, summaryHeaders } = require('./campaign-report.cjs');
-const { workbookBindings, workbookExecutor } = require('./workbook-processing.cjs');
+const { workbookExecutor } = require('./workbook-processing.cjs');
+const { processingSheet, resultColumns, workbookPlan } = require('./processing-plan.cjs');
 
 const XLSX_ROWS = 1_048_575;
 const DAY = 86_400_000;
@@ -61,6 +62,17 @@ async function sample(store, runId, source) {
   };
 }
 
+async function* readRecords(filename, signal) {
+  const stream = createReadStream(filename, { encoding: 'utf8', signal });
+  const lines = createInterface({ input: stream, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) if (line) yield parseJson(line);
+  } finally {
+    lines.close();
+    stream.destroy();
+  }
+}
+
 async function* records(store, run, sourceIndex, signal, options) {
   const source = run.snapshot.sources[sourceIndex];
   demand(source, 'Набор данных отсутствует.');
@@ -84,28 +96,19 @@ async function* records(store, run, sourceIndex, signal, options) {
         return [field.name, value];
       }));
     }
-    const stream = createReadStream(pageFile(store, run.id, sourceIndex, page.batch, page.page), { encoding: 'utf8', signal });
-    const lines = createInterface({ input: stream, crlfDelay: Infinity });
-    try {
-      for await (const line of lines) {
-        if (!line) continue;
-        const row = parseJson(line);
-        if (seen) {
-          const key = get(row, keyPath);
-          if (key !== undefined && key !== null) {
-            const encoded = stringify(key);
-            if (seen.has(encoded)) continue;
-            seen.add(encoded);
-          }
+    for await (const row of readRecords(pageFile(store, run.id, sourceIndex, page.batch, page.page), signal)) {
+      if (seen) {
+        const key = get(row, keyPath);
+        if (key !== undefined && key !== null) {
+          const encoded = stringify(key);
+          if (seen.has(encoded)) continue;
+          seen.add(encoded);
         }
-        if (request) {
-          demand(object(row) && (row.request === undefined || object(row.request)), 'Поля запроса можно добавить к объекту записи.');
-          yield { ...row, request: { ...row.request, ...request } };
-        } else yield row;
       }
-    } finally {
-      lines.close();
-      stream.destroy();
+      if (request) {
+        demand(object(row) && (row.request === undefined || object(row.request)), 'Поля запроса можно добавить к объекту записи.');
+        yield { ...row, request: { ...row.request, ...request } };
+      } else yield row;
     }
   }
 }
@@ -118,8 +121,8 @@ async function* outputRecords(store, run, index, processing = run.snapshot.sourc
   }
 }
 
-async function previewProcessing(store, run, index, processing) {
-  if (processing.scope === 'workbook') return previewWorkbook(store, run, processing);
+async function previewProcessing(store, run, index, processing, workbook) {
+  if (processing.scope === 'workbook') return previewWorkbook(store, run, workbook ?? planForRun(store, run, processing));
   const steps = processingSteps(processing);
   const input = { rows: 0, samples: [] };
   const stages = steps.map(step => ({ type: step.type, input: 0, rows: 0, errors: 0, samples: [] }));
@@ -130,7 +133,7 @@ async function previewProcessing(store, run, index, processing) {
       recordSample(input, record);
       for (const row of processingRows(steps, record, stages)) {
         if (output.samples.length < 3) {
-          recordSample(output, Object.fromEntries(processing.columns.map(column => [column.name, cellFrom(column, row, undefined, row)])));
+          recordSample(output, Object.fromEntries(processing.columns.map(column => [column.name, cellValue(columnValue(column, row, undefined, row))])));
         } else {
           output.rows++;
         }
@@ -198,29 +201,33 @@ function tableColumns(columns) {
   return columns.length ? columns : [{ name: 'Запись', path: '$' }];
 }
 
-function cellFrom(column, row, item, parent) {
-  if (column.path === '$item') return cellValue(item);
-  if (column.path === '$parent') return cellValue(parent);
-  if (column.path.startsWith('$item.')) return cellValue(get(item, column.path.slice(6)));
-  if (column.path.startsWith('$parent.')) return cellValue(get(parent, column.path.slice(8)));
-  return cellValue(get(row, column.path));
+function columnValue(column, row, item, parent) {
+  if (column.path === '$item') return item;
+  if (column.path === '$parent') return parent;
+  if (column.path.startsWith('$item.')) return get(item, column.path.slice(6));
+  if (column.path.startsWith('$parent.')) return get(parent, column.path.slice(8));
+  return get(row, column.path);
 }
 
-async function* tabularRows(readRows, columns, expansion, separate) {
+async function* projectedRows(readRows, columns, expansion, separate) {
   for await (const record of readRows) {
     if (expansion === undefined) {
-      yield columns.map(column => cellFrom(column, record, undefined, record));
+      yield columns.map(column => columnValue(column, record, undefined, record));
       continue;
     }
     const array = get(record, expansion);
     if (array !== undefined && array !== null && !Array.isArray(array)) {
       throw new InputError('Поле для разворачивания должно содержать массив.');
     }
-    if (!separate && !array?.length) yield columns.map(column => cellFrom(column, record, undefined, record));
+    if (!separate && !array?.length) yield columns.map(column => columnValue(column, record, undefined, record));
     for (const item of array ?? []) {
-      yield columns.map(column => cellFrom(column, separate ? item : record, item, record));
+      yield columns.map(column => columnValue(column, separate ? item : record, item, record));
     }
   }
+}
+
+async function* tabularRows(...args) {
+  for await (const values of projectedRows(...args)) yield values.map(cellValue);
 }
 
 function sourceTables(source, readRows, processing, extraColumns = []) {
@@ -243,11 +250,7 @@ function sourceTables(source, readRows, processing, extraColumns = []) {
   return definitions;
 }
 
-async function tables(store, run, override, sourceIndex) {
-  if (override?.scope === 'workbook' || (!override && run.snapshot.workbook)) {
-    return workbookTables(store, run, override ?? run.snapshot.workbook.processing,
-      override ? undefined : run.snapshot.workbook.bindings).definitions;
-  }
+async function sourceDefinitions(store, run, override, sourceIndex) {
   if (!override && run.snapshot.campaignReport) {
     const { statistic, adverts, products } = run.snapshot.campaignReport;
     const lookups = await campaignLookups(records(store, run, adverts), records(store, run, products));
@@ -263,19 +266,78 @@ async function tables(store, run, override, sourceIndex) {
   });
 }
 
-function workbookTables(store, run, processing, indices, preview = false) {
-  const bindings = indices ?? workbookBindings(processing, run.snapshot.sources);
-  const executor = workbookExecutor(processing,
-    source => records(store, run, bindings[source.alias], undefined, source), preview);
+function planForRun(store, run, processing) {
+  return workbookPlan(processing, id => store.processing(id), run.snapshot.sources);
+}
+
+function workbookTables(store, run, plan, preview = false) {
+  const { processing } = plan;
+  const prepared = new Map();
+  const executors = new Map();
+  let temporary;
+
+  function requireSourceRows(index) {
+    const progress = run.progress.sources?.[index];
+    demand(progress?.state === 'completed' || progress?.rows > 0,
+      `В запуске нет сохранённых данных запроса «${run.snapshot.sources[index].template.name}».`);
+  }
+
+  async function* readSource(binding, source, upstream) {
+    if (typeof binding === 'number') {
+      if (upstream) requireSourceRows(binding);
+      yield* records(store, run, binding, undefined, source);
+      return;
+    }
+    const key = JSON.stringify([binding.key, binding.sheetId]);
+    if (!prepared.has(key)) prepared.set(key, prepare(binding, prepared.size + 1));
+    yield* readRecords(await prepared.get(key));
+  }
+
+  async function prepare({ key, sheetId }, number) {
+    const dependency = plan.dependencies[key];
+    const { processing } = dependency;
+    const sheet = processingSheet(processing, sheetId);
+    async function* lines() {
+      let rows;
+      if (processing.scope === 'workbook') {
+        if (!executors.has(key)) executors.set(key, workbookExecutor(processing,
+          source => readSource(dependency.bindings[source.alias], source, true)));
+        rows = executors.get(key).rows(sheet.input);
+      } else {
+        requireSourceRows(dependency.sourceIndex);
+        rows = outputRecords(store, run, dependency.sourceIndex, processing);
+      }
+      const columns = resultColumns(sheet.columns);
+      for await (const values of projectedRows(rows, columns, sheet.expand, sheet.separate)) {
+        yield `${stringify(Object.fromEntries(columns.map((column, index) => [column.key, values[index] ?? null])))}\n`;
+      }
+    }
+    try {
+      const directory = path.join(store.root, 'data', 'runs', run.id);
+      temporary ??= fs.mkdir(directory, { recursive: true, mode: 0o700 }).then(() => fs.mkdtemp(path.join(directory, 'processing-')));
+      const filename = path.join(await temporary, `${number}.ndjson`);
+      await pipeline(lines(), createWriteStream(filename, { mode: 0o600 }));
+      return filename;
+    } catch (error) {
+      const detail = error instanceof InputError ? error.message : 'Не удалось подготовить строки результата.';
+      throw new InputError(`Обработка «${processing.name}», лист «${sheet.name}». ${detail}`);
+    }
+  }
+
+  const executor = workbookExecutor(processing, source => readSource(plan.bindings[source.alias], source, false), preview);
   const definitions = processing.sheets.map(sheet => ({
     name: sheet.name, headers: sheet.columns.map(column => column.name),
     rows: tabularRows(executor.rows(sheet.input), sheet.columns, sheet.expand, sheet.separate), rowCount: 0,
   }));
-  return { ...executor, definitions };
+  return { definitions, stages: executor.stages, async close() {
+    await Promise.allSettled(prepared.values());
+    const directory = await temporary?.catch(() => undefined);
+    if (directory) await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
+  } };
 }
 
-async function previewWorkbook(store, run, processing) {
-  const { definitions, stages } = workbookTables(store, run, processing, undefined, true);
+async function previewWorkbook(store, run, workbook) {
+  const { definitions, stages, close } = workbookTables(store, run, workbook, true);
   const sheets = definitions.map(table => ({ name: table.name, rows: 0, samples: [], used: false }));
   let error;
   try {
@@ -292,6 +354,7 @@ async function previewWorkbook(store, run, processing) {
     error = failure.message;
   } finally {
     for (const table of definitions) await table.rows.return();
+    await close();
   }
   return { scope: 'workbook', stages, sheets, error };
 }
@@ -450,14 +513,17 @@ async function publishFiles(target, name, staged) {
   }
 }
 
-async function exportRun(store, run, format, { rowLimit = XLSX_ROWS, processing, sourceIndex } = {}) {
+async function exportRun(store, run, format, { rowLimit = XLSX_ROWS, processing, sourceIndex, workbook } = {}) {
   demand(['xlsx', 'csv'].includes(format), 'Выберите XLSX или CSV.');
   const sources = processing && processing.scope !== 'workbook' ? { [sourceIndex]: run.progress.sources?.[sourceIndex] }
     : Object.fromEntries(Object.entries(run.progress.sources ?? {}).filter(([index]) => !run.snapshot.sources[index]?.isDependency));
   demand(run.snapshot.sources.length && Object.values(sources).some(source =>
     source?.rows > 0 || source?.state === 'completed'), 'Доступных результатов для экспорта нет.');
   const title = processing?.name ?? run.name;
-  const definitions = await tables(store, run, processing, sourceIndex);
+  const plan = workbook ?? (processing?.scope === 'workbook' ? planForRun(store, run, processing)
+    : processing ? undefined : run.snapshot.workbook);
+  const { definitions, close } = plan ? workbookTables(store, run, plan)
+    : { definitions: await sourceDefinitions(store, run, processing, sourceIndex) };
   demand(definitions.length, 'Доступных таблиц для экспорта нет.');
   const { exportDirectory } = run.snapshot;
   const target = exportDirectory || path.join(store.root, 'exports');
@@ -487,6 +553,7 @@ async function exportRun(store, run, format, { rowLimit = XLSX_ROWS, processing,
     throw error;
   } finally {
     for (const table of definitions) await table.rows.return();
+    await close?.();
     if (temporary) await fs.rm(temporary, { recursive: true, force: true }).catch(() => {});
   }
 }

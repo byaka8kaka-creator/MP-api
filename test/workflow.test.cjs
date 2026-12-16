@@ -1049,6 +1049,90 @@ test('обработка всей выгрузки соединяет сохра
   assert.equal(fx.requests.length, 2);
 });
 
+test('цепочка обработок использует выбранный лист и сохраняет настройки запуска', async t => {
+  const bigId = '9223372036854775807';
+  const fx = await fixture(t, ({ url }) => ({ body: stringify({ rows: url.pathname === '/metrics' ? [
+    { campaign: { id: parseJson(bigId) }, active: true, days: [{ clicks: 0, verified: false }, { clicks: 7, verified: true }] },
+    { campaign: { id: 2 }, active: false, days: [{ clicks: 9, verified: true }] },
+  ] : [{ id: bigId, brand: 'Альфа' }, { id: '2', brand: 'Бета' }] }) }));
+  const { service, store, user, requests } = fx;
+  function publish(name, path) {
+    const id = service.saveDraft(user, stringify({ name, path, method: 'GET', connectionId: 'wildberries',
+      endpointId: 'marketplace', available: true, response: { rows: 'rows' } }));
+    service.publish(user, id);
+    return id;
+  }
+  const metrics = publish('Метрики', '/metrics');
+  const brands = publish('Бренды', '/brands');
+  const testRun = service.createRun(user, { kind: 'test', entry: { templateId: metrics } });
+  await fx.run(testRun);
+  const base = { name: 'Отбор кампаний', folder: 'Реклама / Подготовка', templateId: metrics,
+    steps: [{ type: 'filter', operator: 'equals', path: 'active', value: true }],
+    columns: [{ path: 'campaign.id', name: 'Кампания' }, { path: 'days', name: 'Дни' }] };
+  base.id = service.saveProcessing(user, base);
+  const detail = { name: 'Строки по дням', scope: 'workbook', sources: [{ alias: 'filtered', processingId: base.id }], steps: [],
+    sheets: [{ id: 'days', name: 'Дни', input: 'filtered', expand: 'days', separate: true, columns: [
+      { path: '$parent.campaign/id', name: 'ID кампании' }, { path: 'clicks', name: 'Клики' }, { path: 'verified', name: 'Проверено' },
+    ] }, { id: 'campaigns', name: 'Кампании', input: 'filtered', columns: [{ path: 'campaign/id', name: 'Кампания' }] }] };
+  detail.id = service.saveProcessing(user, detail);
+  assert.equal(store.processing(detail.id).sources[0].sheetId, 'result');
+  const campaignPath = '/parent/campaign~1id';
+  const summary = { name: 'Свод по брендам', scope: 'workbook', sources: [
+    { alias: 'days', processingId: detail.id, sheetId: 'days' }, { alias: 'details', processingId: detail.id, sheetId: 'days' },
+    { alias: 'brands', templateId: brands },
+  ], steps: [
+    { type: 'join', input: 'days', output: 'joined', right: 'brands', as: 'match', matches: 'first', missing: 'error',
+      keys: [{ left: campaignPath, right: 'id', type: 'integer' }] },
+    { type: 'group', input: 'joined', output: 'totals', keys: [{ path: 'match.brand', name: 'brand' }],
+      metrics: [{ op: 'sum', path: 'clicks', name: 'total' }, { op: 'count', name: 'rows' }] },
+  ], sheets: [
+    { name: 'Итоги', input: 'totals', columns: ['brand', 'total', 'rows'].map(path => ({ path, name: path })) },
+    { name: 'Детали', input: 'details', columns: [campaignPath, 'clicks', 'verified'].map(path => ({ path, name: path })) },
+  ] };
+  summary.id = service.saveProcessing(user, summary);
+  const fields = await new ProcessingFieldLists(store).choices({ sources: summary.sources, alias: 'days' });
+  assert.deepEqual(fields.choices.find(field => field.path === campaignPath), { path: campaignPath, types: ['int64', 'number'], label: 'ID кампании' });
+  assert.ok(fields.choices.some(field => field.path === 'clicks' && field.label === 'Клики'));
+
+  const job = { name: 'Реклама', format: 'xlsx', entries: [{ templateId: metrics }, { templateId: brands }], workbookProcessingId: summary.id };
+  assert.throws(() => service.saveJob(user, { ...job, entries: [job.entries[1]] }), /Добавьте источник «filtered»/);
+  assert.throws(() => service.saveJob(user, { ...job, entries: [...job.entries, job.entries[0]] }), /номер источника/);
+  const jobId = service.saveJob(user, job);
+  const usage = service.processingUsage(user, base.id);
+  assert.deepEqual(usage.processings.map(({ name, indirect }) => [name, indirect]), [[detail.name, false], [summary.name, true]]);
+  assert.deepEqual(usage.jobs.map(({ name, indirect }) => [name, indirect]), [[job.name, true]]);
+  assert.throws(() => service.deleteProcessing(user, base.id), /Строки по дням.*Реклама/);
+  assert.throws(() => service.saveProcessing(user, { ...detail, sources: [{ alias: 'filtered', processingId: summary.id,
+    sheetId: store.processing(summary.id).sheets[0].id }] }), /Цикл обработок.*Строки по дням → Свод по брендам → Строки по дням/);
+
+  const runId = service.createRun(user, { kind: 'job', jobId });
+  service.saveProcessing(user, { ...base, steps: [{ ...base.steps[0], value: false }] });
+  const renamed = { ...detail.sheets[0], name: 'Переименованный лист' };
+  service.saveProcessing(user, { ...detail, sheets: [detail.sheets[1], renamed] });
+  await fx.run(runId);
+  const run = store.run(runId);
+  assert.equal(run.state, 'completed', run.progress.exportError);
+  assert.equal(requests.length, 3);
+  assert.equal(service.processingRuns(user, undefined, summary.sources).find(item => item.runId === runId).rows, 4);
+  const current = service.processingPreview(user, { ...summary, runId });
+  const preview = await previewProcessing(store, run, undefined, current.processing, current.workbook);
+  assert.deepEqual(JSON.parse(preview.sheets[0].samples[0]), { brand: 'Бета', total: 9, rows: 1 });
+
+  const first = new ExcelJS.Workbook();
+  await first.xlsx.readFile(savedFile(run.progress.exportPath, run.progress.exportFiles, '.xlsx'));
+  assert.deepEqual(first.getWorksheet('Итоги').getRow(2).values.slice(1), ['Альфа', 7, 2]);
+  assert.deepEqual(first.getWorksheet('Детали').getRow(2).values.slice(1), [bigId, 0, false]);
+  const again = await exportRun(store, run, 'csv');
+  assert.match(await fs.readFile(savedFile(again.path, again.files, '01-Итоги.csv'), 'utf8'), /Альфа,7,2/);
+  assert.equal(requests.length, 3);
+  assert.ok(!(await fs.readdir(path.join(store.root, 'data', 'runs', runId))).some(name => name.startsWith('processing-')));
+
+  service.saveProcessing(user, { ...detail, sheets: [{ ...renamed, columns: renamed.columns.filter(column => column.path !== 'clicks') }] });
+  assert.throws(() => service.processingPreview(user, { ...summary, runId }), /Свод по брендам.*нет поля «clicks»/);
+  service.saveProcessing(user, { ...detail, sheets: [detail.sheets[1]] });
+  assert.throws(() => service.createRun(user, { kind: 'job', jobId }), /доступный лист результата обработки «Строки по дням»/);
+});
+
 test('отгрузки Маркета получают список магазинов и подставляют по одному ID в путь каждой страницы', async t => {
   const largeId = '9223372036854775807';
   let shops = [41, parseJson(largeId), 41];

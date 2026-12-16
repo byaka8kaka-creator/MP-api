@@ -33,12 +33,12 @@ async function openFieldPicker(label, control, load) {
     notices.hidden = !result.notices.length;
     function show() {
       const query = search.value.trim().toLocaleLowerCase('ru');
-      const matches = result.choices.filter(item => item.path.toLocaleLowerCase('ru').includes(query));
+      const matches = result.choices.filter(item => [item.path, item.label].some(value => value?.toLocaleLowerCase('ru').includes(query)));
       list.replaceChildren(...matches.slice(0, 120).map(item => h('button', { type: 'button', class: 'field-option', onclick: () => {
         control.value = item.path;
         control.dispatchEvent(new Event('input', { bubbles: true }));
         panel.close();
-      } }, h('span', { class: 'mono' }, item.path), h('small', { class: 'caption' },
+      } }, h('span', { class: 'field-option-label' }, item.label && h('strong', {}, item.label), h('span', { class: 'mono' }, item.path)), h('small', { class: 'caption' },
         item.types.map(type => processingFieldTypes[type] ?? type).join(' / ')))));
       list.scrollTop = 0;
       let message = '';

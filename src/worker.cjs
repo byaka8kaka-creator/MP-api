@@ -36,14 +36,15 @@ port.on('message', async ({ data }) => {
   }
   if (action === 'export' || action === 'processingPreview') {
     try {
-      const { processingJson, sourceIndex } = data;
-      const processing = processingJson ? parseJson(processingJson) : null;
+      const { processingJson, sourceIndex, workbookJson } = data;
+      const processing = processingJson && parseJson(processingJson);
+      const workbook = workbookJson && parseJson(workbookJson);
       if (action === 'processingPreview') {
-        const value = await previewProcessing(store, store.run(runId), sourceIndex, processing);
+        const value = await previewProcessing(store, store.run(runId), sourceIndex, processing, workbook);
         port.postMessage({ event: 'result', requestId, value });
         return;
       }
-      const output = await exportRun(store, store.run(runId), data.format, { processing: processing ?? undefined, sourceIndex });
+      const output = await exportRun(store, store.run(runId), data.format, { processing, sourceIndex, workbook });
       const latest = store.run(runId);
       if (processing) {
         latest.progress.processingExports ??= {};

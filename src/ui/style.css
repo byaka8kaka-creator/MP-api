@@ -177,6 +177,13 @@ form { margin: 0; }
 }
 .field-option:hover { background: var(--primary-soft); }
 .field-option .caption { flex-shrink: 0; }
+.field-option-label { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.source-path { overflow-wrap: anywhere; }
+.source-tree { align-content: start; }
+.source-tree summary { padding: 5px 0; cursor: pointer; font-weight: 620; overflow-wrap: anywhere; }
+.source-tree-children { display: grid; gap: 5px; padding: 0 0 5px 14px; }
+.source-tree .field-option { overflow-wrap: anywhere; }
+.source-tree .field-option[aria-pressed='true'] { background: var(--primary-soft); border-color: var(--primary); }
 input:not([type='checkbox']), select, textarea {
   background: white;
   color: var(--ink);

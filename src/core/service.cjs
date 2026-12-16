@@ -7,7 +7,8 @@ const { generalLog, logEvent, logTail, preview, referenceValues, runLog, sample 
 const { processingDefaults, processingSteps, validateProcessing } = require('./processings.cjs');
 const { scheduleDecision, validateSchedule } = require('./schedule.cjs');
 const { campaignRecipe, planCampaignReport } = require('./campaign-report.cjs');
-const { validateWorkbook, workbookBindings } = require('./workbook-processing.cjs');
+const { validateWorkbook, validateWorkbookSources } = require('./workbook-processing.cjs');
+const { processingDependencies, processingSheets, processingTemplates, workbookPlan } = require('./processing-plan.cjs');
 
 function canConfigure(user) {
   return user.role === 'admin' || user.role === 'configurator';
@@ -31,10 +32,6 @@ function safeToSee(user, owner) {
 
 const activeStates = new Set(['queued', 'running', 'waiting']);
 
-function processingTemplates(processing) {
-  return processing.scope === 'workbook' ? processing.sources.map(source => source.templateId) : [processing.templateId];
-}
-
 function savedSources(run, bindings) {
   return bindings.some(index => {
     const progress = run.progress.sources?.[index];
@@ -42,10 +39,10 @@ function savedSources(run, bindings) {
   });
 }
 
-function savedWorkbookSources(run, processing) {
+function savedWorkbookSources(run, processing, lookup) {
   try {
-    const bindings = Object.values(workbookBindings(processing, run.snapshot.sources));
-    return savedSources(run, bindings) ? bindings : null;
+    const { sourceIndices } = workbookPlan(processing, lookup, run.snapshot.sources);
+    return savedSources(run, sourceIndices) ? sourceIndices : null;
   } catch (error) {
     if (!(error instanceof InputError)) throw error;
     return null;
@@ -135,6 +132,7 @@ class Service {
     const connections = store.connections();
     const visible = all.filter(record => record.published && (editor || record.published.available));
     const visibleIds = new Set(visible.map(record => record.id));
+    const processings = new Map(store.processings().map(item => [item.id, item]));
     return {
       user,
       jobs: store.jobs(user.role === 'admin' ? null : user.id).map(item => ({
@@ -154,9 +152,12 @@ class Service {
           sheetDefaults: editor ? { columns, expand, tables } : undefined };
       }),
       campaignPreset: editor ? stringify(campaignRecipe(visible.filter(item => !item.archived_at).map(item => item.published))) : undefined,
-      processings: store.processings().filter(item => processingTemplates(item).every(templateId => visibleIds.has(templateId))).map(item => {
-        if (item.scope === 'workbook') return { ...publicValue(item),
-          recipeJson: stringify({ sources: item.sources, steps: item.steps, sheets: item.sheets }, null, 2) };
+      processings: [...processings.values()].filter(item =>
+        processingTemplates(item, id => processings.get(id)).every(templateId => visibleIds.has(templateId))).map(item => {
+        if (item.scope === 'workbook') {
+          const sheets = processingSheets(item);
+          return { ...publicValue({ ...item, sheets }), recipeJson: stringify({ sources: item.sources, steps: item.steps, sheets }, null, 2) };
+        }
         const steps = processingSteps(item);
         return { ...item, steps: publicValue(steps), recipeJson: stringify({ steps, columns: item.columns }, null, 2) };
       }),
@@ -210,6 +211,10 @@ class Service {
         const record = this.store.template(templateId);
         demand(record?.published && (!record.archived_at || previousIds.has(templateId)), 'Выберите опубликованный шаблон для каждого источника.');
       }
+      const { bindings } = workbookPlan(processing, id => this.store.processing(id));
+      for (const source of processing.sources) {
+        if (source.processingId) source.sheetId = bindings[source.alias].sheetId;
+      }
     } else {
       const templateId = id(value.templateId);
       demand(!previous || previous.templateId === templateId, 'Создайте отдельную обработку для другого шаблона.');
@@ -228,30 +233,47 @@ class Service {
     return validateProcessing(config, template);
   }
 
-  workbookFor(user, processingId) {
+  workbookFor(user, processingId, sources) {
     const config = this.store.processing(id(processingId));
     demand(config?.scope === 'workbook', 'Выберите обработку всей выгрузки.');
-    demand(canConfigure(user) || processingTemplates(config).every(templateId => this.store.template(templateId)?.published?.available),
+    const lookup = id => this.store.processing(id);
+    demand(canConfigure(user) || processingTemplates(config, lookup).every(templateId => this.store.template(templateId)?.published?.available),
       'Обработка выгрузки недоступна.');
-    return validateWorkbook(config);
+    return workbookPlan(validateWorkbook(config), lookup, sources);
+  }
+
+  processingUsage(user, processingId) {
+    demand(canConfigure(user), 'Обработки редактирует настройщик.');
+    const items = new Map(this.store.processings().map(item => [item.id, item]));
+    demand(items.has(id(processingId)), 'Обработка отсутствует.');
+    const dependents = [...items.values()].filter(item =>
+      processingDependencies(item, id => items.get(id)).some(dependency => dependency.id === processingId));
+    const affected = new Set([processingId, ...dependents.map(item => item.id)]);
+    return {
+      processings: dependents.map(item => ({ name: item.name, folder: item.folder,
+        indirect: !item.sources.some(source => source.processingId === processingId) })),
+      jobs: this.store.jobs().flatMap(({ value }) => {
+        const selected = [value.workbookProcessingId, ...value.entries.map(entry => entry.processingId)];
+        return selected.some(id => affected.has(id)) ? [{ name: value.name, folder: value.folder,
+          indirect: !selected.includes(processingId) }] : [];
+      }),
+    };
   }
 
   deleteProcessing(user, processingId) {
-    demand(canConfigure(user), 'Обработки редактирует настройщик.');
-    const config = this.store.processing(id(processingId));
-    demand(config, 'Обработка отсутствует.');
-    const jobs = this.store.jobs().filter(job => job.value.workbookProcessingId === processingId ||
-      job.value.entries.some(entry => entry.processingId === processingId));
-    demand(!jobs.length, `Уберите обработку из выгрузок перед удалением. ${jobs.map(job => job.value.name).join(', ')}`);
-    this.store.removeProcessing(processingId);
+    this.store.transaction(() => {
+      const { processings, jobs } = this.processingUsage(user, processingId);
+      const usedBy = [...processings, ...jobs];
+      demand(!usedBy.length, `Уберите обработку из источников и выгрузок перед удалением. ${usedBy.map(item => item.name).join(', ')}`);
+      this.store.removeProcessing(processingId);
+    });
   }
 
   processingFromRun(user, run, value) {
     if (value.workbook === true) {
-      const processing = this.workbookFor(user, value.processingId);
-      const bindings = workbookBindings(processing, run.snapshot.sources);
-      demand(savedSources(run, Object.values(bindings)), 'В запуске нет сохранённых строк для обработки.');
-      return { processing };
+      const workbook = this.workbookFor(user, value.processingId, run.snapshot.sources);
+      demand(savedSources(run, workbook.sourceIndices), 'В запуске нет сохранённых строк для обработки.');
+      return { processing: workbook.processing, workbook };
     }
     const index = value.source;
     demand(Number.isInteger(index) && run.snapshot.sources[index], 'Выберите источник данных.');
@@ -260,19 +282,28 @@ class Service {
     return { sourceIndex: index, processing: this.processingFor(user, value.processingId, run.snapshot.sources[index].template) };
   }
 
-  processingRuns(user, templateId, workbookSources) {
+  processingRuns(user, templateId, workbookSources, processingId) {
     demand(canConfigure(user), 'Настройка обработки доступна настройщику.');
+    const items = new Map(this.store.processings().map(item => [item.id, item]));
+    const lookup = id => items.get(id);
+    let workbook;
     if (workbookSources !== undefined) {
-      if (!Array.isArray(workbookSources) || !workbookSources.length) return [];
+      const idForPreview = processingId ? id(processingId) : randomUUID();
+      try { workbook = { id: idForPreview, name: lookup(idForPreview)?.name ?? 'Предпросмотр', sources: validateWorkbookSources(workbookSources) }; }
+      catch (error) {
+        if (!(error instanceof InputError)) throw error;
+        return [];
+      }
+      workbookPlan(workbook, lookup);
     } else id(templateId);
     return this.store.runs(user.role === 'admin' ? null : user.id).flatMap(summary => {
       if (activeStates.has(summary.state)) return [];
       const run = this.store.run(summary.id);
       if (!run) return [];
-      if (workbookSources) {
-        const bindings = savedWorkbookSources(run, { sources: workbookSources });
+      if (workbook) {
+        const bindings = savedWorkbookSources(run, workbook, lookup);
         return bindings ? [{ runId: run.id, name: summary.name, created: summary.created,
-          rows: [...new Set(bindings)].reduce((sum, index) => sum + (run.progress.sources?.[index]?.rows ?? 0), 0) }] : [];
+          rows: bindings.reduce((sum, index) => sum + (run.progress.sources?.[index]?.rows ?? 0), 0) }] : [];
       }
       return run.snapshot.sources.flatMap((source, index) => {
         const progress = run.progress.sources?.[index];
@@ -289,9 +320,9 @@ class Service {
     demand(!activeStates.has(run.state), 'Дождитесь завершения запуска.');
     if (value.scope === 'workbook') {
       const processing = validateWorkbook({ ...value, id: value.id ?? randomUUID() });
-      const bindings = workbookBindings(processing, run.snapshot.sources);
-      demand(savedSources(run, Object.values(bindings)), 'В запуске нет сохранённых строк для предпросмотра.');
-      return { runId: run.id, processing };
+      const workbook = workbookPlan(processing, id => this.store.processing(id), run.snapshot.sources);
+      demand(savedSources(run, workbook.sourceIndices), 'В запуске нет сохранённых строк для предпросмотра.');
+      return { runId: run.id, processing, workbook };
     }
     const index = value.source;
     demand(Number.isInteger(index) && run.snapshot.sources[index], 'Выберите сохранённый источник.');
@@ -384,11 +415,13 @@ class Service {
     const records = this.store.templates();
     const published = templateDependents(records, templateId);
     const affected = templateDependents(records, templateId, true);
+    const processings = new Map(this.store.processings().map(item => [item.id, item]));
     return {
       jobs: this.store.jobs().filter(job => job.value.entries.some(entry => published.has(entry.templateId)))
         .map(job => ({ name: job.value.name, folder: job.value.folder,
           indirect: !job.value.entries.some(entry => entry.templateId === templateId) })),
-      processings: this.store.processings().filter(processing => processingTemplates(processing).some(id => published.has(id)))
+      processings: [...processings.values()].filter(processing =>
+        processingTemplates(processing, id => processings.get(id)).some(id => published.has(id)))
         .map(processing => ({ name: processing.name, indirect: !processingTemplates(processing).includes(templateId) })),
       templates: records.filter(record => record.id !== templateId && affected.has(record.id))
         .map(record => ({ name: record.draft.name, folder: record.draft.folder,
@@ -570,8 +603,7 @@ class Service {
       ...(exportDirectory ? { exportDirectory: path.resolve(exportDirectory) } : {}) };
     let createdProcessing;
     if (value.workbookProcessingId) {
-      const processing = this.workbookFor(owner, value.workbookProcessingId);
-      workbookBindings(processing, sources);
+      const { processing } = this.workbookFor(owner, value.workbookProcessingId, sources);
       job.workbookProcessingId = processing.id;
     } else if (value.campaignReport === true) {
       planCampaignReport(sources);
@@ -604,8 +636,7 @@ class Service {
         exportDirectory: job.value.exportDirectory,
         scheduledFor: value.scheduledFor ?? null };
       if (job.value.workbookProcessingId) {
-        const processing = this.workbookFor(actor, job.value.workbookProcessingId);
-        snapshot.workbook = { processing, bindings: workbookBindings(processing, snapshot.sources) };
+        snapshot.workbook = this.workbookFor(actor, job.value.workbookProcessingId, snapshot.sources);
       } else if (job.value.campaignReport) snapshot.campaignReport = planCampaignReport(snapshot.sources);
       return this.store.createRun({ owner: job.owner, jobId: job.id, name: job.value.name, kind: 'job', snapshot, now });
     }
@@ -633,9 +664,12 @@ class Service {
   runSummary(user, runId) {
     const run = this.getRun(user, runId);
     const { snapshot, ...summary } = run;
-    const workbookChoices = activeStates.has(run.state) ? [] : this.store.processings().filter(item => item.scope === 'workbook' &&
-      (canConfigure(user) || processingTemplates(item).every(templateId => this.store.template(templateId)?.published?.available)) &&
-      savedWorkbookSources(run, item)).map(item => item.id);
+    const processings = activeStates.has(run.state) ? [] : this.store.processings();
+    const byId = new Map(processings.map(item => [item.id, item]));
+    const lookup = id => byId.get(id);
+    const workbookChoices = processings.filter(item => item.scope === 'workbook' &&
+      (canConfigure(user) || processingTemplates(item, lookup).every(templateId => this.store.template(templateId)?.published?.available)) &&
+      savedWorkbookSources(run, item, lookup)).map(item => item.id);
     return {
       ...summary, workbookChoices, workbookProcessingName: snapshot.workbook?.processing.name ?? (snapshot.campaignReport ? 'Свод РК' : undefined),
       sources: snapshot.sources.map(source => {

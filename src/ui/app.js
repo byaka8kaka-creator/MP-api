@@ -193,6 +193,7 @@ function modal(title, body, footer) {
 }
 
 editor.addEventListener('close', () => {
+  if (editor.open) return;
   liveRunDetails = null;
   editor.replaceChildren();
 });
@@ -311,7 +312,7 @@ function render() {
 
 function folderTree(items, folders, pathFor) {
   const tree = { items: [], children: new Map() };
-  const add = folderPath => folderPath.split('/').filter(Boolean).reduce((node, name) => {
+  const add = folderPath => (Array.isArray(folderPath) ? folderPath : folderPath.split('/').filter(Boolean)).reduce((node, name) => {
     if (!node.children.has(name)) node.children.set(name, { items: [], children: new Map() });
     return node.children.get(name);
   }, tree);
@@ -706,7 +707,7 @@ function jobEditor(job) {
   formModal(job ? 'Настройка выгрузки' : 'Новая выгрузка', [
     fields(field('Название', name), field('Папка', folder), field('Формат файлов', format)),
     field('Папка сохранения', exportDirectory, 'При пустом поле используется папка exports приложения.', chooseDirectory),
-    field('Обработка всей выгрузки', workbook, 'Добавьте указанные в обработке источники. Она строит выбранные в ней листы из сохранённых ответов API.'),
+    field('Обработка всей выгрузки', workbook, 'Добавьте шаблоны, которые используют выбранная обработка и её источники.'),
     enabled.label, schedule, h('h3', {}, 'Источники'), sourceList,
     cluster(btn('Добавить источник', () => add(), 'compact')),
   ], 'Сохранить', async () => {
@@ -727,15 +728,15 @@ function processingPage(workspace) {
   const processingTable = entries => table(['Обработка', 'Область обработки', 'Шаги', 'Действия'], entries.map(processing => {
     const workbook = processing.scope === 'workbook';
     const sources = workbook ? processing.sources : [processing];
-    const templateNames = sources.map(source => workspace.options.find(option => option.id === source.templateId)?.name).filter(Boolean);
+    const sourceNames = sources.map(source => source.processingId
+      ? processings.find(item => item.id === source.processingId)?.name
+      : workspace.options.find(option => option.id === source.templateId)?.name).filter(Boolean);
     return h('tr', {}, h('td', { class: 'title-cell' }, h('strong', {}, processing.name)),
-      h('td', {}, h('div', {}, workbook ? 'Вся выгрузка' : 'Один источник'), h('small', { class: 'caption' }, [...new Set(templateNames)].join(' · '))),
+      h('td', {}, h('div', {}, workbook ? 'Вся выгрузка' : 'Один источник'), h('small', { class: 'caption' }, [...new Set(sourceNames)].join(' · '))),
       h('td', {}, number.format(processing.steps.length)),
       h('td', {}, cluster(editor && btn('Изменить', () => processingEditor(processing), 'compact'),
-        editor && btn('Удалить', () => formModal('Удалить обработку', h('p', {}, processing.name), 'Удалить', async () => {
-          await call('deleteProcessing', { processingId: processing.id });
-          await done('Обработка удалена.');
-        }), 'compact danger'),
+        editor && btn('Где используется', () => processingUsageDialog(processing), 'compact'),
+        editor && btn('Удалить', () => processingUsageDialog(processing, true), 'compact danger'),
         btn('История запусков', () => { state.page = 'logs'; render(); }, 'compact'))));
   }));
   return [
@@ -749,6 +750,21 @@ function processingPage(workspace) {
           ? 'Опубликуйте шаблон запроса, чтобы создать обработку.'
           : 'Сохранённых обработок пока нет.')),
   ];
+}
+
+async function processingUsageDialog(processing, deleting = false) {
+  const usage = await call('processingUsage', { processingId: processing.id });
+  const groups = [['Обработки', usage.processings], ['Выгрузки', usage.jobs]].filter(([, entries]) => entries.length);
+  modal(deleting ? 'Удалить обработку' : 'Где используется', [
+    h('h3', {}, processing.name),
+    groups.length ? groups.map(([label, entries]) => stack(h('strong', {}, label), h('ul', {}, entries.map(entry => h('li', {},
+      [entry.folder, entry.name].filter(Boolean).join(' / '), entry.indirect && ' · через другую обработку')))))
+      : h('p', { class: 'caption' }, 'У обработки нет действующих ссылок.'),
+    deleting && groups.length > 0 && h('p', { class: 'notice' }, 'Перед удалением уберите обработку из указанных настроек.'),
+  ], deleting ? btn('Удалить', async () => {
+    await call('deleteProcessing', { processingId: processing.id });
+    await done('Обработка удалена.');
+  }, 'danger', groups.length > 0) : !groups.length && btn('Удалить…', () => processingUsageDialog(processing, true), 'danger'));
 }
 
 function selectConnection(connections) {

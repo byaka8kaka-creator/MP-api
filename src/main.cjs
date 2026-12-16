@@ -260,18 +260,21 @@ async function actions(action, value) {
       return service.deleteJob(user, value.jobId);
     case 'processing':
       return service.saveProcessing(user, readJson(value.json, 'Обработка'));
+    case 'processingUsage':
+      return service.processingUsage(user, value.processingId);
     case 'deleteProcessing':
       return service.deleteProcessing(user, value.processingId);
     case 'processingRuns':
-      return service.processingRuns(user, value.templateId, value.sourcesJson === undefined ? undefined : readJson(value.sourcesJson, 'Источники'));
+      return service.processingRuns(user, value.templateId, value.sourcesJson === undefined ? undefined : readJson(value.sourcesJson, 'Источники'), value.processingId);
     case 'processingFields':
       demand(user.role !== 'user', 'Выбор полей доступен настройщику.');
       return requestWorker('processingFields', { fieldContext: value });
     case 'processingPreview': {
-      const { runId, sourceIndex, processing } = service.processingPreview(user, {
+      const { runId, sourceIndex, processing, workbook } = service.processingPreview(user, {
         ...readJson(value.json, 'Обработка'), runId: value.runId, source: value.source,
       });
-      return requestWorker('processingPreview', { runId, sourceIndex, processingJson: stringify(processing) });
+      return requestWorker('processingPreview', { runId, sourceIndex, processingJson: stringify(processing),
+        workbookJson: workbook && stringify(workbook) });
     }
     case 'run': {
       demand(!quitting && workerReady, 'Рабочий процесс сейчас недоступен.');
@@ -298,9 +301,9 @@ async function actions(action, value) {
       const run = service.getRun(user, value.runId);
       demand(!activeStates.has(run.state) && workerReady && !quitting, 'Дождитесь завершения задания.');
       demand(['csv', 'xlsx'].includes(value.format), 'Выберите CSV или XLSX.');
-      const { processing, sourceIndex } = value.processingId ? service.processingFromRun(user, run, value) : {};
+      const { processing, sourceIndex, workbook } = value.processingId ? service.processingFromRun(user, run, value) : {};
       return requestWorker('export', { runId: run.id, format: value.format, sourceIndex,
-        processingJson: processing && stringify(processing) });
+        processingJson: processing && stringify(processing), workbookJson: workbook && stringify(workbook) });
     }
     case 'openOutput': {
       const run = service.getRun(user, value.runId);

@@ -6,9 +6,9 @@ const rowSteps = ['filter', 'validate', 'expandArray', 'expandObjects', 'copy'];
 
 function list(value, label, read, empty = false) {
   demand(Array.isArray(value) && (empty || value.length), `Укажите ${label}.`);
-  return value.map(item => {
+  return value.map((item, index) => {
     demand(object(item), `Проверьте ${label}.`);
-    return read(item);
+    return read(item, index);
   });
 }
 
@@ -76,45 +76,52 @@ function workbookStep(step, known) {
   }
 }
 
+function validateWorkbookSources(value) {
+  return unique(list(value, 'источники обработки', source => {
+    const alias = id(source.alias);
+    const occurrence = source.occurrence === undefined ? {} : { occurrence: positive(source.occurrence, 'номер источника', 30) };
+    if (source.processingId !== undefined) {
+      demand(source.templateId === undefined, 'Выберите один тип источника обработки.');
+      return { alias, processingId: id(source.processingId), ...occurrence,
+        ...(source.sheetId !== undefined ? { sheetId: id(source.sheetId) } : {}) };
+    }
+    return { alias, templateId: id(source.templateId), ...occurrence, allRows: source.allRows === true,
+      requestFields: unique(list(source.requestFields ?? [], 'поля из параметров запроса', field => ({ path: path(field.path), name: id(field.name) }), true),
+        'name', 'Имена полей из запроса должны различаться.') };
+  }), 'alias', 'Имена источников должны различаться.');
+}
+
+function workbookSheetId(sheet, index) {
+  return sheet.id ?? `sheet-${index + 1}`;
+}
+
 function validateWorkbook(value) {
   demand(object(value), 'Укажите настройки обработки выгрузки.');
-  const sources = unique(list(value.sources, 'источники обработки', source => ({
-    alias: id(source.alias), templateId: id(source.templateId),
-    ...(source.occurrence !== undefined ? { occurrence: positive(source.occurrence, 'номер источника', 30) } : {}),
-    allRows: source.allRows === true,
-    requestFields: unique(list(source.requestFields ?? [], 'поля из параметров запроса', field => ({ path: path(field.path), name: id(field.name) }), true),
-      'name', 'Имена полей из запроса должны различаться.'),
-  })), 'alias', 'Имена источников должны различаться.');
+  const sources = validateWorkbookSources(value.sources);
   const known = new Set(sources.map(source => source.alias));
   const steps = list(value.steps, 'шаги обработки', step => {
     const config = workbookStep(step, known);
     known.add(config.output);
     return config;
   }, true);
-  const sheets = list(value.sheets, 'листы результата', sheet => {
+  const sheets = unique(list(value.sheets, 'листы результата', (sheet, index) => {
     const input = id(sheet.input);
     demand(known.has(input), `Для листа выберите существующий набор «${input}».`);
     const fields = columns(sheet.columns);
     demand(fields.length > 0 && fields.length <= 16_384, 'Выберите колонки листа.');
-    return { name: text(sheet.name, 'название листа'), input, columns: fields,
+    return { id: id(workbookSheetId(sheet, index)), name: text(sheet.name, 'название листа'), input, columns: fields,
       ...(sheet.expand !== undefined ? { expand: path(sheet.expand), separate: sheet.separate === true } : {}) };
-  });
+  }), 'id', 'Идентификаторы листов результата должны различаться.');
   return { id: id(value.id), name: text(value.name, 'название обработки'), scope: 'workbook', sources, steps, sheets };
 }
 
-function workbookBindings(processing, sources) {
-  return Object.fromEntries(processing.sources.map(source => {
-    demand(object(source), 'Проверьте источники обработки.');
-    id(source.alias);
-    id(source.templateId);
-    if (source.occurrence !== undefined) positive(source.occurrence, 'номер источника', 30);
-    const matching = sources.flatMap((item, index) => !item.isDependency && item.template.id === source.templateId ? [index] : []);
-    const index = source.occurrence ? matching[source.occurrence - 1] : matching.length === 1 ? matching[0] : undefined;
-    demand(index !== undefined, matching.length > 1
-      ? `Для «${source.alias}» укажите номер источника с этим шаблоном в обработке.`
-      : `Добавьте источник «${source.alias}» с выбранным шаблоном в выгрузку.`);
-    return [source.alias, index];
-  }));
+function workbookSourceIndex(source, sources) {
+  const matching = sources.flatMap((item, index) => !item.isDependency && item.template.id === source.templateId ? [index] : []);
+  const index = source.occurrence ? matching[source.occurrence - 1] : matching.length === 1 ? matching[0] : undefined;
+  demand(index !== undefined, matching.length > 1
+    ? `Для «${source.alias}» укажите номер источника с этим шаблоном в обработке.`
+    : `Добавьте источник «${source.alias}» с выбранным шаблоном в выгрузку.`);
+  return index;
 }
 
 function keyPart(value, type) {
@@ -325,4 +332,4 @@ function workbookExecutor(processing, readSource, preview) {
   return { stages, rows: alias => datasets.get(alias)() };
 }
 
-module.exports = { validateWorkbook, workbookBindings, workbookExecutor };
+module.exports = { validateWorkbook, validateWorkbookSources, workbookExecutor, workbookSheetId, workbookSourceIndex };

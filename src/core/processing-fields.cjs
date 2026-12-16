@@ -1,6 +1,8 @@
 const { readSample } = require('./datasets.cjs');
 const { InputError, integer, isLosslessNumber, object, parseJson, pathParts } = require('./json.cjs');
 const { id, responseRows } = require('./model.cjs');
+const { processingSheet, resultColumns } = require('./processing-plan.cjs');
+const { processingSteps } = require('./processings.cjs');
 
 const sampleItems = 50;
 const sampleDepth = 20;
@@ -119,6 +121,15 @@ function addRequestFields(row, parameters, requestFields) {
   return namedFields(row, [['request', request]]);
 }
 
+function sheetField(row, sheet, path) {
+  const item = sheet.expand === undefined ? undefined : at(row, sheet.expand)?.item;
+  if (path === '$item') return item;
+  if (path === '$parent') return row;
+  if (path.startsWith('$item.')) return at(item, path.slice(6));
+  if (path.startsWith('$parent.')) return at(row, path.slice(8));
+  return at(sheet.expand !== undefined && sheet.separate ? item : row, path);
+}
+
 function fieldChoices(row, selection) {
   const { kind, path } = selection;
   const requiredTypes = kind === 'details' ? ['array', 'object'] : ['array', 'object'].includes(kind) ? [kind] : [];
@@ -127,8 +138,8 @@ function fieldChoices(row, selection) {
   function visit(node, prefix) {
     if (!node?.types.size) return;
     if (choices.length >= maxChoices) { limited = true; return; }
-    if (!requiredTypes.length || requiredTypes.some(type => node.types.has(type))) {
-      choices.push({ path: prefix, types: [...node.types] });
+    if (!requiredTypes.length || requiredTypes.some(type => node.types.has(type)) || node.label && node.types.has('unknown')) {
+      choices.push({ path: prefix, types: [...node.types], ...(node.label ? { label: node.label } : {}) });
     }
     const children = kind === 'details' ? unwrapArrays(node)?.fields : node.fields;
     if (children) for (const [name, child] of children) {
@@ -183,7 +194,8 @@ class ProcessingFieldLists {
     this.cache = new Map();
   }
 
-  async source(source) {
+  async source(source, ancestors = new Set()) {
+    if (source.processingId) return this.processingSource(source, ancestors);
     if (!source.templateId) return { notices: ['Выберите шаблон запроса в источнике.'] };
     const record = this.store.template(id(source.templateId));
     if (!record?.published) return { notices: ['Опубликованный шаблон недоступен.'] };
@@ -209,12 +221,36 @@ class ProcessingFieldLists {
       notices: sample.notice ? [sample.notice] : [] };
   }
 
-  async workbook(sources, steps, alias) {
+  async processingSource(source, ancestors) {
+    const processing = this.store.processing(id(source.processingId));
+    if (!processing) return { notices: ['Выбранная обработка недоступна.'] };
+    if (ancestors.has(processing.id)) return { notices: [`Цикл обработок с участием «${processing.name}».`] };
+    let sheet;
+    try { sheet = processingSheet(processing, source.sheetId); }
+    catch (error) {
+      if (!(error instanceof InputError)) throw error;
+      return { notices: [error.message] };
+    }
+    let input;
+    if (processing.scope === 'workbook') {
+      input = await this.workbook(processing.sources, processing.steps, sheet.input, new Set([...ancestors, processing.id]));
+    } else {
+      input = await this.source({ templateId: processing.templateId });
+      input.row = processingSteps(processing).reduce((row, step) => project(step, row), input.row);
+    }
+    const fields = new Map(resultColumns(sheet.columns).map(column => {
+      const field = sheetField(input.row, sheet, column.path) ?? shape('unknown');
+      return [column.key, { ...field, label: column.name }];
+    }));
+    return { row: shape('object', fields), notices: input.notices };
+  }
+
+  async workbook(sources, steps, alias, ancestors) {
     const datasets = new Map();
     for (const source of sources) {
       if (!source.alias || datasets.has(source.alias)) continue;
       let result;
-      datasets.set(source.alias, () => result ??= this.source(source));
+      datasets.set(source.alias, () => result ??= this.source(source, ancestors));
     }
     for (const step of steps) {
       if (!step.output || datasets.has(step.output)) continue;
