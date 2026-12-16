@@ -1,9 +1,11 @@
 const assert = require('node:assert/strict');
+const { execFile } = require('node:child_process');
 const fs = require('node:fs/promises');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
+const { promisify } = require('node:util');
 const ExcelJS = require('exceljs');
 const { exportRun, logTail, previewProcessing, prune, runLog, sample, writePage } = require('../src/core/datasets.cjs');
 const { parseJson, stringify } = require('../src/core/json.cjs');
@@ -70,6 +72,19 @@ function savedFile(directory, files, suffix) {
   const filename = files.find(name => name.endsWith(suffix));
   assert.ok(filename, `Ожидался файл с окончанием «${suffix}».`);
   return path.join(directory, filename);
+}
+
+async function assertWindowsExportAttributes(directory, files) {
+  if (process.platform !== 'win32') return;
+  const attrib = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'attrib.exe');
+  const run = promisify(execFile);
+  for (const file of files) {
+    const filename = path.join(directory, file);
+    const { stdout } = await run(attrib, [filename.length >= 260 ? path.toNamespacedPath(filename) : filename], { windowsHide: true });
+    const flags = stdout.match(/^[A-Z ]+(?=[A-Za-z]:\\|\\\\)/)?.[0];
+    assert.ok(flags, stdout);
+    assert.equal(flags.includes('H'), file.endsWith(' — результат.json'), file);
+  }
 }
 
 test('три шаблона работают через HTTP, разбивают период и список, сохраняют страницы и XLSX', async t => {
@@ -180,6 +195,7 @@ test('выгрузки сохраняют свои папки, датируют 
   assert.equal(automatic.progress.exportPath, shared);
   assert.deepEqual(automatic.progress.exportFiles, [`${base} (2) — 01-Сборочные задания FBS.csv`, `${base} (2) — результат.json`]);
   assert.deepEqual((await fs.readdir(shared)).sort(), [...run.progress.exportFiles, ...automatic.progress.exportFiles].sort());
+  await assertWindowsExportAttributes(shared, [...run.progress.exportFiles, ...automatic.progress.exportFiles]);
 
   const moved = service.createRun(user, { kind: 'job', jobId: first });
   await fx.run(moved);
@@ -219,7 +235,9 @@ test('ошибка папки сохранения оставляет строк
   service.saveJob(user, { ...spec, id: jobId, exportDirectory: '' });
   const defaultRun = service.createRun(user, { kind: 'job', jobId });
   await fx.run(defaultRun);
-  assert.equal(path.dirname(store.run(defaultRun).progress.exportPath), path.join(store.root, 'exports'));
+  const { exportPath, exportFiles } = store.run(defaultRun).progress;
+  assert.equal(path.dirname(exportPath), path.join(store.root, 'exports'));
+  await assertWindowsExportAttributes(exportPath, exportFiles);
 });
 
 test('сетевой журнал сохраняет адрес, метод и причину сбоя без значений параметров и ключей', async t => {

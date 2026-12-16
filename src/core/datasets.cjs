@@ -1,9 +1,11 @@
+const { execFile } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { constants, createReadStream, createWriteStream } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { createInterface } = require('node:readline');
 const { finished, pipeline } = require('node:stream/promises');
+const { promisify } = require('node:util');
 const ExcelJS = require('exceljs');
 const { InputError, get, inferShape, isLosslessNumber, object, parseJson, publicValue, scalarText, stringify } = require('./json.cjs');
 const { batches, demand } = require('./model.cjs');
@@ -14,6 +16,7 @@ const { processingSheet, resultColumns, workbookPlan } = require('./processing-p
 
 const XLSX_ROWS = 1_048_575;
 const DAY = 86_400_000;
+const runCommand = promisify(execFile);
 
 function resultDir(store, runId, source) {
   return path.join(store.root, 'data', 'runs', runId, `source-${source + 1}`);
@@ -513,6 +516,14 @@ async function publishFiles(target, name, staged) {
   }
 }
 
+async function hideResultFile(filename) {
+  if (process.platform !== 'win32') return;
+  const attrib = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'attrib.exe');
+  const fullName = filename.length >= 260 ? path.toNamespacedPath(filename) : filename;
+  // Сохранённые файлы доступны и в папках, где нельзя изменить их атрибуты.
+  await runCommand(attrib, ['+H', fullName], { windowsHide: true, timeout: 5000 }).catch(() => {});
+}
+
 async function exportRun(store, run, format, { rowLimit = XLSX_ROWS, processing, sourceIndex, workbook } = {}) {
   demand(['xlsx', 'csv'].includes(format), 'Выберите XLSX или CSV.');
   const sources = processing && processing.scope !== 'workbook' ? { [sourceIndex]: run.progress.sources?.[sourceIndex] }
@@ -540,14 +551,20 @@ async function exportRun(store, run, format, { rowLimit = XLSX_ROWS, processing,
       savedAt: new Date(savedAt).toISOString(),
       tables: definitions.map(table => ({ name: table.name, rows: table.rowCount })),
     }, null, 2), { mode: 0o600 });
+    const resultIndex = staged.length;
     staged.push({ path: result, suffix: ' — результат.json' });
-    if (exportDirectory) return { path: target, files: await publishFiles(target, name, staged), savedAt };
-
-    const files = staged.map(file => name + file.suffix);
-    for (const [index, file] of staged.entries()) await fs.rename(file.path, path.join(temporary, files[index]));
-    const dir = path.join(target, `${run.id}--${name}-${format}-${randomUUID().slice(0, 8)}`);
-    await fs.rename(temporary, dir);
-    return { path: dir, files, savedAt };
+    let directory = target;
+    let files;
+    if (exportDirectory) {
+      files = await publishFiles(target, name, staged);
+    } else {
+      files = staged.map(file => name + file.suffix);
+      for (const [index, file] of staged.entries()) await fs.rename(file.path, path.join(temporary, files[index]));
+      directory = path.join(target, `${run.id}--${name}-${format}-${randomUUID().slice(0, 8)}`);
+      await fs.rename(temporary, directory);
+    }
+    await hideResultFile(path.join(directory, files[resultIndex]));
+    return { path: directory, files, savedAt };
   } catch (error) {
     if (error.code) throw new InputError(`Не удалось сохранить файлы в папку «${target}» (${error.code}).`);
     throw error;
