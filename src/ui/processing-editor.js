@@ -195,7 +195,8 @@ function showProcessingPreview(result) {
 
 function processingEditor(saved) {
   const existingTemplates = new Set(saved?.sources?.map(source => source.templateId) ?? [saved?.templateId]);
-  const choices = state.workspace.options.filter(item => !item.archived || existingTemplates.has(item.id));
+  const choices = [...state.workspace.options, ...state.workspace.draftOptions.filter(item => existingTemplates.has(item.id))]
+    .filter(item => !item.archived || existingTemplates.has(item.id));
   const scope = select([['source', 'Один источник'], ['workbook', 'Вся выгрузка']], saved?.scope ?? 'source');
   scope.disabled = Boolean(saved);
   const isWorkbook = () => scope.value === 'workbook';

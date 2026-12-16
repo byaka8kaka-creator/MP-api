@@ -8,7 +8,7 @@ const { Store } = require('./core/store.cjs');
 const { Service } = require('./core/service.cjs');
 const { InputError, readJson, stringify } = require('./core/json.cjs');
 const { demand, id } = require('./core/model.cjs');
-const { logEvent } = require('./core/datasets.cjs');
+const { fileName, logEvent } = require('./core/datasets.cjs');
 
 const root = process.env.MP_API_HOME ? path.resolve(process.env.MP_API_HOME)
   : app.isPackaged ? path.dirname(process.execPath) : path.resolve(__dirname, '..');
@@ -16,6 +16,7 @@ const pageFile = path.join(__dirname, 'ui', 'index.html');
 const rendererUrl = pathToFileURL(pageFile).href;
 const iconFile = path.join(__dirname, 'ui', 'icon.png');
 const activeStates = new Set(['queued', 'running', 'waiting']);
+const packageLimit = 5 * 1024 * 1024;
 
 let store;
 let service;
@@ -32,6 +33,7 @@ let scheduling = false;
 let scheduleTimer;
 let retentionTimer;
 let workerIssue;
+let openedPackage;
 
 const queued = new Set();
 const running = new Set();
@@ -213,7 +215,7 @@ async function actions(action, value) {
     currentUser = user.id;
     return user;
   }
-  if (action === 'logout') { currentUser = null; return null; }
+  if (action === 'logout') { currentUser = null; openedPackage = null; return null; }
   const user = currentUser && store.user(currentUser);
   demand(user, 'Сначала войдите в аккаунт.');
   if (action === 'changePassword') return store.changePassword(user.id, value.current, value.password);
@@ -223,6 +225,10 @@ async function actions(action, value) {
       return { ...service.workspace(user), workerIssue, quitting };
     case 'connection':
       return service.saveConnection(user, value.json);
+    case 'connectionTransfer':
+      return service.connectionTransfer(user, value);
+    case 'deleteConnection':
+      return service.deleteConnection(user, value.connectionId);
     case 'credentials':
       return service.credentialSettings(user, value, value.save);
     case 'draft':
@@ -336,7 +342,9 @@ async function actions(action, value) {
     }
     case 'pack': {
       const content = service.pack(user, value);
-      const save = await dialog.showSaveDialog(window, { defaultPath: 'mp-api-templates.json', filters: [{ name: 'JSON', extensions: ['json'] }] });
+      demand(Buffer.byteLength(content) <= packageLimit, 'Пакет настроек слишком большой.');
+      const name = fileName(readJson(content, 'Пакет').root.name);
+      const save = await dialog.showSaveDialog(window, { defaultPath: `${name}.mp-api.json`, filters: [{ name: 'Пакет MP API', extensions: ['json'] }] });
       if (!save.canceled) await fs.writeFile(save.filePath, content, 'utf8');
       return !save.canceled;
     }
@@ -345,8 +353,22 @@ async function actions(action, value) {
       const opened = await dialog.showOpenDialog(window, { properties: ['openFile'], filters: [{ name: 'JSON', extensions: ['json'] }] });
       if (opened.canceled) return null;
       const [filename] = opened.filePaths;
-      demand((await fs.stat(filename)).size <= 5 * 1024 * 1024, 'Пакет настроек слишком большой.');
-      return service.import(user, await fs.readFile(filename, 'utf8'));
+      const stats = await fs.stat(filename);
+      demand(stats.isFile() && stats.size <= packageLimit, 'Проверьте размер и тип файла пакета.');
+      const raw = await fs.readFile(filename, 'utf8');
+      demand(Buffer.byteLength(raw) <= packageLimit, 'Пакет настроек слишком большой.');
+      const packageInfo = service.inspectImport(user, raw);
+      openedPackage = { id: randomUUID(), userId: user.id, raw };
+      return { ...packageInfo, id: openedPackage.id, filename: path.basename(filename) };
+    }
+    case 'previewImport':
+    case 'applyImport': {
+      const current = openedPackage;
+      demand(current && current.id === value.id && current.userId === user.id, 'Откройте пакет настроек заново.');
+      if (action === 'previewImport') return service.previewImport(user, current.raw, value.options);
+      const result = service.import(user, current.raw, value.options);
+      openedPackage = null;
+      return result;
     }
     case 'createUser':
       demand(user.role === 'admin', 'Управление аккаунтами доступно администратору.');

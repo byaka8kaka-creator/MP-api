@@ -40,6 +40,10 @@ class Store {
         hash TEXT NOT NULL, salt TEXT NOT NULL, must_change INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS connections (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS import_links (
+        kind TEXT, origin TEXT, source_id TEXT, scope TEXT, target_id TEXT NOT NULL,
+        PRIMARY KEY (kind, origin, source_id, scope)
+      );
       CREATE TABLE IF NOT EXISTS secrets (id TEXT PRIMARY KEY, encrypted TEXT NOT NULL, expires INTEGER);
       CREATE TABLE IF NOT EXISTS secret_heads (
         connection_id TEXT, endpoint_id TEXT, profile_id TEXT, environment TEXT, secret_id TEXT REFERENCES secrets(id),
@@ -186,6 +190,37 @@ class Store {
       .run(connection.id, stringify(connection));
   }
 
+  packageOrigin() {
+    this.db.prepare("INSERT OR IGNORE INTO settings VALUES ('packageOrigin', ?)").run(stringify(randomUUID()));
+    return this.setting('packageOrigin');
+  }
+
+  importedId(kind, origin, sourceId, scope) {
+    return this.db.prepare('SELECT target_id FROM import_links WHERE kind = ? AND origin = ? AND source_id = ? AND scope = ?')
+      .get(kind, origin, sourceId, scope)?.target_id;
+  }
+
+  linkImport(kind, origin, sourceId, scope, targetId) {
+    this.db.prepare(`INSERT INTO import_links VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(kind, origin, source_id, scope) DO UPDATE SET target_id = excluded.target_id`)
+      .run(kind, origin, sourceId, scope, targetId);
+  }
+
+  moveConnectionMetadata(source, target) {
+    this.db.prepare("INSERT OR IGNORE INTO folders SELECT kind, ?, path FROM folders WHERE kind = 'template' AND scope = ?")
+      .run(target, source);
+    this.db.prepare("UPDATE import_links SET target_id = ? WHERE kind = 'connection' AND target_id = ?").run(target, source);
+    this.db.prepare(`INSERT OR IGNORE INTO import_links SELECT kind, origin, source_id, ?, target_id
+      FROM import_links WHERE kind = 'template' AND scope = ?`).run(target, source);
+  }
+
+  removeConnection(id) {
+    this.db.prepare('DELETE FROM secret_heads WHERE connection_id = ?').run(id);
+    this.db.prepare("DELETE FROM folders WHERE kind = 'template' AND scope = ?").run(id);
+    this.db.prepare("DELETE FROM import_links WHERE (kind = 'connection' AND target_id = ?) OR (kind = 'template' AND scope = ?)").run(id, id);
+    this.db.prepare('DELETE FROM connections WHERE id = ?').run(id);
+  }
+
   secretRef(connection, endpoint, profile, environment) {
     return this.db.prepare(`
       SELECT s.id, s.expires FROM secret_heads h JOIN secrets s ON s.id = h.secret_id
@@ -248,11 +283,11 @@ class Store {
     this.db.prepare('DELETE FROM templates WHERE id = ?').run(id);
   }
 
-  publish(id) {
+  publish(id, definition) {
     const current = this.template(id);
     demand(current, 'Черновик отсутствует.');
     const version = current.version + 1;
-    this.db.prepare('INSERT INTO template_versions VALUES (?, ?, ?, ?)').run(id, version, stringify(current.draft), Date.now());
+    this.db.prepare('INSERT INTO template_versions VALUES (?, ?, ?, ?)').run(id, version, stringify(definition ?? current.draft), Date.now());
     this.db.prepare('UPDATE templates SET version = ? WHERE id = ?').run(version, id);
     return version;
   }
@@ -393,6 +428,10 @@ class Store {
     this.db.prepare(`
       INSERT INTO dictionaries VALUES (?, ?, ?) ON CONFLICT(template_id) DO UPDATE SET run_id = excluded.run_id, updated = excluded.updated
     `).run(templateId, runId, Date.now());
+  }
+
+  clearDictionary(templateId) {
+    this.db.prepare('DELETE FROM dictionaries WHERE template_id = ?').run(templateId);
   }
 
   referencedRuns() {

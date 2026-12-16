@@ -419,7 +419,10 @@ test('справочник обновляется явно, переноситс
     parameter.reference ? { ...parameter, reference: { ...parameter.reference, templateId: dependent } } : parameter) })), /цикл/);
   const content = service.pack(user, { templateId: dependent });
   assert.doesNotMatch(content, /fixture-key|fixture-clientId/);
-  assert.deepEqual(service.import(user, content), { connections: 1, templates: 2 });
+  const imported = service.import(user, content);
+  assert.deepEqual(imported.connectionIds, ['ozon']);
+  assert.equal(imported.templates, 2);
+  assert.equal(imported.created.templates, 0);
 });
 
 test('пакеты не содержат ключей, конечный адрес защищён, параметры обычного пользователя ограничены', async t => {
@@ -438,6 +441,154 @@ test('пакеты не содержат ключей, конечный адре
   const source = { connection: store.connection(initial.id), template, environment: 'production' };
   assert.throws(() => requestFor(source, { limit: 1000 }, { link: 'https://different.example/path' }), /за пределы/);
   assert.throws(() => service.saveDraft(user, stringify({ ...template, path: '//other.example' })), /относительным/);
+});
+
+test('пакет переносит выгрузку и цепочку обработок в существующий Маркет на другом ПК', async t => {
+  const author = await fixture(t);
+  const target = await fixture(t, ({ url }) => ({ body: url.pathname === '/v2/campaigns'
+    ? '{"campaigns":[{"id":41}]}' : '{"orders":[{"id":7,"date":"2026-12-16"},{"id":9,"date":"2026-12-15"}]}' }));
+  const { store, service, user } = author;
+  const local = target.store.connection('yandex-market');
+  store.putConnection(local);
+  const login = { connectionId: local.id, endpointId: 'partner', profileId: 'default', environment: 'production' };
+  service.credentialSettings(user, { ...login, values: { key: 'key-on-author-computer' } }, true);
+  target.service.credentialSettings(target.user, { ...login, values: { key: 'key-on-target-computer' } }, true);
+  const localKey = target.store.secretRef(local.id, 'partner', 'default', 'production').id;
+  const localTemplate = target.store.template('yandex-shipments');
+
+  function publish(name, method, path, rows, parameters = []) {
+    const id = service.saveDraft(user, stringify({ name, folder: 'Заказы / Маркет', method, path, connectionId: local.id,
+      endpointId: 'partner', parameters, response: { rows }, available: true }));
+    service.publish(user, id);
+    return id;
+  }
+  const shops = publish('Список компаний ЯМ', 'GET', '/v2/campaigns', 'campaigns');
+  const orders = publish('Заказы ЯМ', 'POST', '/v1/businesses/{businessId}/orders', 'orders', [
+    { name: 'businessId', type: 'integer', where: 'path', min: 1 },
+    { name: 'fromDate', type: 'date', where: 'body', key: 'dates.creationDateFrom', required: true },
+    { name: 'campaignIds', type: 'array', items: { type: 'integer' }, where: 'body',
+      reference: { templateId: shops, mode: 'all', path: 'id' } },
+  ]);
+  await author.run(service.createRun(user, { kind: 'dictionary', entry: { templateId: shops } }));
+  const filter = { name: 'Отмены ЯМ', folder: 'Маркет / Подготовка', templateId: orders,
+    steps: [{ type: 'filter', path: 'date', valueType: 'date', operator: 'equals', value: { daysFromRun: 0 } }],
+    columns: [{ name: 'Номер', path: 'id' }] };
+  const filterId = service.saveProcessing(user, filter);
+  const workbookId = service.saveProcessing(user, { name: 'Свод отмен', scope: 'workbook', folder: 'Маркет / Своды',
+    sources: [{ alias: 'filtered', processingId: filterId, sheetId: 'result' }], steps: [],
+    sheets: [{ id: 'report', name: 'Отмены', input: 'filtered', columns: filter.columns }] });
+  const jobId = service.saveJob(user, { name: 'Отмены ЯМ', folder: 'Маркет / Ежедневные', format: 'xlsx', workbookProcessingId: workbookId,
+    exportDirectory: path.join(store.root, 'exports'), schedule: { days: [1, 3], time: '10:00' },
+    entries: [{ templateId: orders, processingId: filterId, values: '{"businessId":9223372036854775807,"fromDate":{"daysFromRun":0}}' }] });
+
+  const single = parseJson(service.pack(user, { templateId: orders }));
+  assert.deepEqual(single.templates.map(item => item.id).sort(), [orders, shops].sort());
+  assert.deepEqual(single.processings, []);
+  const recipe = parseJson(service.pack(user, { processingId: workbookId }));
+  assert.deepEqual(recipe.processings.map(item => item.id).sort(), [workbookId, filterId].sort());
+  assert.deepEqual(recipe.jobs, []);
+  const content = service.pack(user, { jobId });
+  assert.doesNotMatch(content, /key-on-author-computer|exportDirectory|schedule_cursor/);
+  assert.match(content, /9223372036854775807/);
+  const review = target.service.previewImport(target.user, content, { publish: true });
+  assert.equal(review.connections[0].selection, 'yandex-market');
+  assert.equal(review.jobs.length, 1);
+  const before = target.requests.length;
+  const warehouse = path.join(target.store.root, 'exports', 'Маркет');
+  await fs.mkdir(warehouse);
+  const imported = target.service.import(target.user, content, { jobs: { [jobId]: { directory: warehouse } } });
+  assert.deepEqual(imported.created, { connections: 0, templates: 2, processings: 2, jobs: 1 });
+  assert.ok(imported.jobResults[0].issues.some(issue => /Опубликуйте шаблон/.test(issue)));
+  const activated = target.service.import(target.user, content, { publish: true });
+  assert.deepEqual(activated.created, { connections: 0, templates: 0, processings: 0, jobs: 0 });
+  assert.match(activated.jobResults[0].issues[0], /обновите справочник/);
+  assert.equal(target.requests.length, before);
+  assert.equal(target.store.connections().filter(item => item.name === 'Яндекс Маркет').length, 1);
+  assert.deepEqual(target.store.template('yandex-shipments'), localTemplate);
+  assert.equal(target.store.secretRef(local.id, 'partner', 'default', 'production').id, localKey);
+
+  const importedJob = target.store.jobs().find(item => item.value.name === 'Отмены ЯМ');
+  assert.equal(importedJob.value.schedule, null);
+  assert.deepEqual(importedJob.value.importedSchedule, { days: [1, 3], time: '10:00' });
+  assert.equal(importedJob.value.exportDirectory, warehouse);
+  assert.match(importedJob.value.entries[0].values, /9223372036854775807/);
+  const importedOrders = target.store.template(importedJob.value.entries[0].templateId);
+  const importedShopId = importedOrders.published.parameters[2].reference.templateId;
+  assert.notEqual(importedOrders.id, orders);
+  assert.notEqual(importedShopId, shops);
+  assert.equal(importedOrders.published.folder, 'Заказы/Маркет');
+  const importedWorkbook = target.store.processing(importedJob.value.workbookProcessingId);
+  assert.equal(importedWorkbook.sources[0].processingId, importedJob.value.entries[0].processingId);
+  assert.equal(importedWorkbook.sources[0].sheetId, 'result');
+  await target.run(target.service.createRun(target.user, { kind: 'dictionary', entry: { templateId: importedShopId } }));
+  const today = new Date(2026, 11, 16, 12).valueOf();
+  const runId = target.service.createRun(target.user, { kind: 'job', jobId: importedJob.id }, today);
+  await target.run(runId);
+  const run = target.store.run(runId);
+  assert.equal(run.state, 'completed', run.progress.exportError);
+  const book = new ExcelJS.Workbook();
+  await book.xlsx.readFile(savedFile(run.progress.exportPath, run.progress.exportFiles, '.xlsx'));
+  assert.deepEqual(book.getWorksheet('Отмены').getSheetValues().slice(1).map(row => row.slice(1)), [['Номер'], [7]]);
+  assert.match(target.requests.at(-1).url.pathname, /9223372036854775807/);
+  assert.equal(target.requests.at(-1).headers['api-key'], 'key-on-target-computer');
+  assert.deepEqual(JSON.parse(target.requests.at(-1).body), { dates: { creationDateFrom: '2026-12-16' }, campaignIds: [41] });
+  assert.deepEqual(target.service.import(target.user, content, { publish: true }).created,
+    { connections: 0, templates: 0, processings: 0, jobs: 0 });
+
+  const changed = store.template(orders).draft;
+  service.saveDraft(user, stringify({ ...changed, name: 'Заказы ЯМ v2' }));
+  service.publish(user, orders);
+  const update = service.pack(user, { templateId: orders });
+  const reviewUpdate = target.service.previewImport(target.user, update);
+  const conflict = reviewUpdate.templates.find(item => item.id === orders);
+  assert.equal(conflict.targetId, importedOrders.id);
+  assert.equal(conflict.candidates.find(item => item.id === importedOrders.id).same, false);
+  target.service.import(target.user, update, { records: { template: { [orders]: { action: 'update', targetId: importedOrders.id } } } });
+  assert.equal(target.store.template(importedOrders.id).draft.name, 'Заказы ЯМ v2');
+  assert.equal(target.store.template(importedOrders.id).published.name, 'Заказы ЯМ');
+
+  const damaged = parseJson(content);
+  damaged.jobs[0].workbookProcessingId = 'absent';
+  const count = target.store.templates().length;
+  assert.throws(() => target.service.import(target.user, stringify(damaged)), /обработку всей выгрузки/);
+  assert.equal(target.store.templates().length, count);
+  assert.equal(target.store.jobs().length, 1);
+});
+
+test('старый пакет переиспользует подключение, а перенос дубля сохраняет ссылки и версии', async t => {
+  const { store, service, user } = await fixture(t);
+  const original = store.connection('yandex-market');
+  const importedConnection = { ...original, id: 'incoming-market', endpoints: [{ ...original.endpoints[0], id: 'market-endpoint' }],
+    profiles: [{ ...original.profiles[0], id: 'market-key' }] };
+  const oldPackage = JSON.stringify({ format: 'mp-api-config', version: 1, connections: [importedConnection], templates: [
+    { id: 'other-orders', name: 'Дополнительные заказы', connectionId: importedConnection.id, endpointId: 'market-endpoint',
+      profileId: 'market-key', method: 'GET', path: '/test/orders', folder: 'Папка / Вложенная', response: { rows: 'orders' } },
+  ] });
+  assert.deepEqual(service.import(user, oldPackage).connectionIds, [original.id]);
+  const initial = store.templates().find(item => item.draft.path === '/test/orders');
+  assert.equal(initial.draft.endpointId, 'partner');
+  assert.equal(initial.version, 0);
+  assert.equal(service.import(user, oldPackage).created.templates, 0);
+
+  const separate = service.import(user, oldPackage, { connections: { 'incoming-market': '$new' }, publish: true });
+  const source = store.connection(separate.connectionIds[0]);
+  const duplicate = store.templates().find(item => item.draft.connectionId === source.id);
+  assert.equal(duplicate.version, 1);
+  const processingId = service.saveProcessing(user, { name: 'Обработка дубля', templateId: duplicate.id, steps: [], columns: [{ path: 'id', name: 'ID' }] });
+  const jobId = service.saveJob(user, { name: 'Выгрузка дубля', format: 'csv', entries: [{ templateId: duplicate.id, processingId }] });
+  const review = service.connectionTransfer(user, { connectionId: source.id });
+  assert.ok(review.targets.some(item => item.id === original.id));
+  assert.deepEqual(review.jobs, ['Выгрузка дубля']);
+  assert.throws(() => service.deleteConnection(user, source.id), /Сначала перенесите/);
+  assert.equal(service.connectionTransfer(user, { connectionId: source.id, targetId: original.id }), 1);
+  assert.equal(store.template(duplicate.id).published.connectionId, original.id);
+  assert.equal(store.template(duplicate.id).version, 2);
+  assert.equal(store.versions(duplicate.id).at(-1).value.connectionId, source.id);
+  assert.equal(store.job(jobId).value.entries[0].templateId, duplicate.id);
+  assert.equal(store.processing(processingId).templateId, duplicate.id);
+  service.deleteConnection(user, source.id);
+  assert.equal(store.connection(source.id), null);
+  assert.equal(service.import(user, oldPackage).created.templates, 0);
 });
 
 test('разбиение по байтам применяется только к разрешённому списку', () => {
@@ -615,8 +766,9 @@ test('обработка воронки разворачивает период�
 function installAdvertising(fx) {
   const { service, user, store } = fx;
   const bundle = require('../examples/wb-search-clusters.json');
-  assert.deepEqual(service.import(user, JSON.stringify(bundle)), { connections: 1, templates: 3 });
-  const connection = store.connections().find(item => item.name === bundle.connections[0].name);
+  const imported = service.import(user, JSON.stringify(bundle));
+  assert.equal(imported.created.templates, 3);
+  const connection = store.connection(imported.connectionIds[0]);
   const url = store.connection('wildberries').endpoints[0].url;
   service.saveConnection(user, stringify({ ...connection, endpoints: [{ ...connection.endpoints[0], url }] }));
   service.credentialSettings(user, {

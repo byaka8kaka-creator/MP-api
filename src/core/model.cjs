@@ -12,6 +12,25 @@ function demand(valid, message) {
   if (!valid) throw new InputError(message);
 }
 
+function validateGraph(proposed, templates) {
+  const visited = new Set();
+  const visiting = new Set();
+  function visit(template) {
+    demand(!visiting.has(template.id), 'Настройки создают цикл зависимостей справочников.');
+    if (visited.has(template.id)) return;
+    visiting.add(template.id);
+    for (const { reference } of template.parameters) {
+      if (!reference) continue;
+      const source = templates.get(reference.templateId);
+      demand(source && source.connectionId === template.connectionId, 'Выберите шаблон справочника из того же подключения.');
+      visit(source);
+    }
+    visiting.delete(template.id);
+    visited.add(template.id);
+  }
+  visit(proposed);
+}
+
 function text(value, label, max = 160) {
   demand(typeof value === 'string' && value.trim() && value.length <= max, `Укажите ${label} (до ${max} символов).`);
   return value.trim();
@@ -648,4 +667,4 @@ function historyWarning(template, values, now = new Date()) {
 }
 
 module.exports = { batches, clone, columns, dateMs, demand, folder, historyWarning, id, initialPosition, inputValues, methods,
-  nextPosition, parameterText, positive, profileFor, requestFor, responseRows, text, validateConnection, validateTemplate };
+  nextPosition, parameterText, positive, profileFor, requestFor, responseRows, text, validateConnection, validateGraph, validateTemplate };

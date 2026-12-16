@@ -357,6 +357,7 @@ function scheduleLabel(value) {
 
 function jobPage(workspace) {
   const { jobs, runs, folders, options } = workspace;
+  const editor = state.user.role !== 'user';
   const jobFolders = folders.filter(item => item.kind === 'job');
   const hasTemplates = options.some(option => !option.archived);
   const jobIds = new Set(jobs.map(job => job.id));
@@ -366,17 +367,22 @@ function jobPage(workspace) {
     return h('tr', {},
       h('td', { class: 'title-cell' }, h('strong', {}, job.value.name),
         h('small', {}, `${job.value.format.toUpperCase()} · Источников ${job.value.entries.length}`)),
-      h('td', {}, scheduleLabel(job.value.schedule), job.pending_at && h('div', { class: 'caption' }, `Проверка ${time(job.pending_at)}`)),
-      h('td', {}, last ? runStatus(last) : h('span', { class: 'caption' }, 'Ожидает запуска')),
+      h('td', {}, scheduleLabel(job.value.schedule), job.pending_at && h('div', { class: 'caption' }, `Проверка ${time(job.pending_at)}`),
+        job.value.importedSchedule && h('small', { class: 'caption' }, `Импортировано · ${scheduleLabel(job.value.importedSchedule)}`)),
+      h('td', {}, last ? runStatus(last) : !job.setup?.length && h('span', { class: 'caption' }, 'Ожидает запуска'),
+        job.setup?.length > 0 && h('details', { class: 'fold' }, h('summary', {}, 'Требует настройки'),
+          h('ul', {}, job.setup.map(issue => h('li', {}, issue))))),
       h('td', {}, cluster(
-        btn('Запустить', () => start({ kind: 'job', jobId: job.id }), 'primary compact', job.active || workspace.quitting),
+        btn('Запустить', () => start({ kind: 'job', jobId: job.id }), 'primary compact', job.active || workspace.quitting || Boolean(job.setup?.length)),
         btn('Изменить', () => jobEditor(job.value), 'compact'),
+        editor && btn('Экспорт настроек', () => exportPackage({ jobId: job.id }), 'compact'),
         btn('Удалить', () => deleteJobDialog(job), 'danger compact'),
       )));
   }));
   return [
     header('Выгрузки', 'Запускайте сохранённые наборы запросов и получайте результаты в XLSX или CSV.',
-      cluster(btn('Новая папка', () => createFolder('job')), btn('Создать выгрузку', () => jobEditor(), 'primary', !hasTemplates))),
+      cluster(editor && btn('Импорт пакета', importPackage), btn('Новая папка', () => createFolder('job')),
+        btn('Создать выгрузку', () => jobEditor(), 'primary', !hasTemplates))),
     h('div', { class: 'metrics' }, [
       ['Сохранено', jobs.length],
       ['В работе', shownRuns.filter(run => active.has(run.state)).length],
@@ -624,7 +630,7 @@ function jobTemplatePicker(options, folders, initial, onSelect) {
     const entries = [...current.children.keys()].map(name => btn(`${name} ›`, () => navigate([...path, name]), 'compact'));
     const selectedHere = current.items.some(item => item.id === chosen?.id);
     const templates = select([['', 'Выберите шаблон', true], ...current.items.map(option =>
-      [option.id, option.archived ? `${option.name} (архив)` : option.name])],
+      [option.id, `${option.name}${option.archived ? ' (архив)' : option.draft ? ' (черновик)' : ''}`])],
       selectedHere ? chosen.id : '', event => {
         chosen = current.items.find(item => item.id === event.target.value);
         onSelect(chosen);
@@ -647,7 +653,9 @@ function jobTemplatePicker(options, folders, initial, onSelect) {
 }
 
 function jobEditor(job) {
-  const { options, processings, folders } = state.workspace;
+  const { options: published, processings, folders, draftOptions } = state.workspace;
+  const savedTemplates = new Set(job?.entries.map(item => item.templateId));
+  const options = [...published, ...(job?.imported ? draftOptions.filter(item => savedTemplates.has(item.id)) : [])];
   const name = input(job?.name, { required: true, maxlength: 160 });
   const folder = input(job?.folder, { maxlength: 250, placeholder: 'Рабочие / Заказы' });
   const exportDirectory = input(job?.exportDirectory, { placeholder: 'Папка exports приложения' });
@@ -664,8 +672,9 @@ function jobEditor(job) {
   }
   const workbook = select(workbookModes, job?.workbookProcessingId ?? (job?.campaignReport ? 'legacyCampaign' : ''));
   const enabled = checkbox('Запуск по расписанию', Boolean(job?.schedule));
-  const days = week.map(([day, label]) => [day, checkbox(label, job?.schedule?.days.includes(day) ?? false)]);
-  const scheduledTime = input(job?.schedule?.time ?? '09:00', { type: 'time' });
+  const schedulePreset = job?.schedule ?? job?.importedSchedule;
+  const days = week.map(([day, label]) => [day, checkbox(label, schedulePreset?.days.includes(day) ?? false)]);
+  const scheduledTime = input(schedulePreset?.time ?? '09:00', { type: 'time' });
   const schedule = stack(h('div', { class: 'days' }, days.map(([, item]) => item.label)), field('Время компьютера', scheduledTime));
   schedule.hidden = !enabled.control.checked;
   enabled.control.addEventListener('change', () => { schedule.hidden = !enabled.control.checked; });
@@ -708,6 +717,7 @@ function jobEditor(job) {
     fields(field('Название', name), field('Папка', folder), field('Формат файлов', format)),
     field('Папка сохранения', exportDirectory, 'При пустом поле используется папка exports приложения.', chooseDirectory),
     field('Обработка всей выгрузки', workbook, 'Добавьте шаблоны, которые используют выбранная обработка и её источники.'),
+    job?.importedSchedule && h('p', { class: 'caption' }, `Импортированное расписание ${scheduleLabel(job.importedSchedule)}.`),
     enabled.label, schedule, h('h3', {}, 'Источники'), sourceList,
     cluster(btn('Добавить источник', () => add(), 'compact')),
   ], 'Сохранить', async () => {
@@ -735,13 +745,14 @@ function processingPage(workspace) {
       h('td', {}, h('div', {}, workbook ? 'Вся выгрузка' : 'Один источник'), h('small', { class: 'caption' }, [...new Set(sourceNames)].join(' · '))),
       h('td', {}, number.format(processing.steps.length)),
       h('td', {}, cluster(editor && btn('Изменить', () => processingEditor(processing), 'compact'),
+        editor && btn('Экспорт настроек', () => exportPackage({ processingId: processing.id }), 'compact'),
         editor && btn('Где используется', () => processingUsageDialog(processing), 'compact'),
         editor && btn('Удалить', () => processingUsageDialog(processing, true), 'compact danger'),
         btn('История запусков', () => { state.page = 'logs'; render(); }, 'compact'))));
   }));
   return [
     header('Обработки', 'Подготовьте данные для Excel или CSV. Обработку можно добавить в новую выгрузку или применить к результату в журнале.',
-      editor && cluster(btn('Новая папка', () => createFolder('processing')),
+      editor && cluster(btn('Импорт пакета', importPackage), btn('Новая папка', () => createFolder('processing')),
         btn('Новая обработка', () => processingEditor(), 'primary', !supported))),
     section('Сохранённые обработки', null,
       processings.length || processingFolders.length
@@ -781,14 +792,17 @@ function connectionMenu(connections, selected) {
     } }, connection.name)));
 }
 
-function apiPage({ connections }) {
+function apiPage({ connections, templates }) {
   const selected = selectConnection(connections);
+  const hasTemplates = selected && templates.some(item => item.draft.connectionId === selected.id || item.published?.connectionId === selected.id);
   return [
     header('Подключения', 'Адреса API, ключи и общие лимиты.', btn('Новое подключение', () => connectionEditor(), 'primary')),
     h('div', { class: 'split' }, connectionMenu(connections, selected), selected &&
       section(selected.name, cluster(btn('Авторизация', () => credentialsEditor(selected), 'compact', !selected.profiles.length),
         btn('Подключение', () => connectionEditor(selected), 'compact'),
-        btn('Открыть шаблоны', () => { state.page = 'templates'; render(); }, 'compact')),
+        btn('Открыть шаблоны', () => { state.page = 'templates'; render(); }, 'compact'),
+        hasTemplates && connections.length > 1 && btn('Перенести шаблоны', () => transferConnectionDialog(selected), 'compact'),
+        !hasTemplates && btn('Удалить пустое подключение', () => deleteConnectionDialog(selected), 'compact danger')),
       h('div', { class: 'card-body stack' }, selected.endpoints.map(endpoint =>
         h('div', {}, h('strong', {}, endpoint.name), h('div', { class: 'mono' }, endpoint.url),
           endpoint.sandbox && h('div', { class: 'mono caption' }, 'Песочница · ', endpoint.sandbox)))))),
@@ -808,13 +822,13 @@ function templatePage({ connections, templates, folders }) {
       record.archived ? btn('Восстановить', () => archiveTemplate(record, false), 'compact')
         : btn('Настроить', () => templateEditor(selected, record), 'compact'),
       !record.archived && btn('Тест', () => singleRun(record, 'test'), 'compact'),
+      btn('Экспорт шаблона', () => exportPackage({ templateId: record.id }), 'compact'),
       btn('Где используется', () => templateUsageDialog(record), 'compact'),
       h('details', { class: 'fold' }, h('summary', {}, 'Ещё'),
         cluster(
           btn('Образец ответа', () => showSample(record.id), 'compact', !record.sampleRunId),
           btn('Версии', () => showVersions(record.id), 'compact', !record.version),
           !record.archived && btn('Обновить справочник', () => singleRun(record, 'dictionary'), 'compact', !record.version),
-          btn('Экспорт шаблона', () => call('pack', { templateId: record.id }), 'compact'),
           !record.archived && btn('Архивировать', () => archiveTemplate(record, true), 'compact'),
           btn('Удалить', () => templateUsageDialog(record, true), 'compact danger'),
         )),
@@ -822,14 +836,7 @@ function templatePage({ connections, templates, folders }) {
   const visibleFolders = archived ? [] : folders.filter(item => item.kind === 'template' && item.scope === selected?.id);
   return [
     header('Шаблоны запросов', null,
-      cluster(btn('Импорт пакета', async () => {
-        const result = await call('import');
-        if (result) {
-          state.showArchivedTemplates = false;
-          await refresh(true);
-          showToast(`Импортировано шаблонов: ${result.templates}.`);
-        }
-      }), !archived && btn('Новый шаблон', () => templateEditor(selected), 'primary', !selected))),
+      cluster(btn('Импорт пакета', importPackage), !archived && btn('Новый шаблон', () => templateEditor(selected), 'primary', !selected))),
     h('div', { class: 'split' }, connectionMenu(connections, selected), selected &&
       section(archived ? `Архив · ${selected.name}` : selected.name, cluster(
         btn(archived ? 'Действующие шаблоны' : 'Архив', () => {
@@ -837,7 +844,7 @@ function templatePage({ connections, templates, folders }) {
           render();
         }, 'compact'),
         !archived && btn('Папка', () => createFolder('template', selected.id), 'compact'),
-        !archived && btn('Экспорт', () => call('pack', { connectionId: selected.id }), 'compact')),
+        !archived && btn('Экспорт всех шаблонов', () => exportPackage({ connectionId: selected.id }), 'compact')),
       records.length || visibleFolders.length
         ? groupFolders(records, visibleFolders, item => item.draft.folder, entries, { kind: 'template', scope: selected.id, archived })
         : h('div', { class: 'empty' }, archived ? 'Архив пуст.' : 'Создайте шаблон для этого подключения.'))),

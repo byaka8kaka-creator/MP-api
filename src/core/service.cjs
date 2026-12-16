@@ -2,13 +2,16 @@ const { randomUUID } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { InputError, object, publicValue, readJson, stringify } = require('./json.cjs');
-const { demand, folder, id, inputValues, profileFor, text, validateConnection, validateTemplate } = require('./model.cjs');
+const { demand, folder, id, inputValues, profileFor, text, validateConnection, validateGraph, validateTemplate } = require('./model.cjs');
 const { generalLog, logEvent, logTail, preview, referenceValues, runLog, sample } = require('./datasets.cjs');
 const { processingDefaults, processingSteps, validateProcessing } = require('./processings.cjs');
 const { scheduleDecision, validateSchedule } = require('./schedule.cjs');
 const { campaignRecipe, planCampaignReport } = require('./campaign-report.cjs');
 const { validateWorkbook, validateWorkbookSources } = require('./workbook-processing.cjs');
 const { processingDependencies, processingSheets, processingTemplates, workbookPlan } = require('./processing-plan.cjs');
+const { exportConfig, jobValues, readConfig } = require('./config-package.cjs');
+const { applyImport, importOverview, planImport } = require('./config-import.cjs');
+const { deleteEmptyConnection, inspectConnectionTransfer, transferConnection } = require('./connection-transfer.cjs');
 
 function canConfigure(user) {
   return user.role === 'admin' || user.role === 'configurator';
@@ -57,25 +60,6 @@ function formTemplate(template, version) {
       defaultJson: param.default === undefined ? '' : stringify(param.default),
     })),
   };
-}
-
-function validateGraph(proposed, templates) {
-  const visited = new Set();
-  const path = new Set();
-  function visit(template) {
-    demand(!path.has(template.id), 'Настройки создают цикл зависимостей справочников.');
-    if (visited.has(template.id)) return;
-    path.add(template.id);
-    for (const parameter of template.parameters) {
-      if (!parameter.reference) continue;
-      const source = templates.get(parameter.reference.templateId);
-      demand(source && source.connectionId === template.connectionId, 'Выберите шаблон справочника из того же подключения.');
-      visit(source);
-    }
-    path.delete(template.id);
-    visited.add(template.id);
-  }
-  visit(proposed);
 }
 
 function templateDependents(templates, templateId, includeDrafts = false) {
@@ -137,6 +121,7 @@ class Service {
       user,
       jobs: store.jobs(user.role === 'admin' ? null : user.id).map(item => ({
         ...item, active: store.activeJob(item.id),
+        ...(item.value.imported ? { setup: this.jobIssues(store.user(item.owner), item.value) } : {}),
       })),
       runs: store.runs(user.role === 'admin' ? null : user.id),
       folders: store.folders().filter(row => row.kind === 'job' ? row.scope === user.id : editor),
@@ -151,8 +136,16 @@ class Service {
           processingDefaults: editor ? processingDefaults(record.published) : undefined,
           sheetDefaults: editor ? { columns, expand, tables } : undefined };
       }),
+      draftOptions: editor ? all.filter(record => !record.published).map(record => {
+        const definition = record.draft;
+        const connection = connections.find(item => item.id === definition.connectionId);
+        const endpoint = connection?.endpoints.find(item => item.id === definition.endpointId);
+        const { columns, expand, tables } = definition.response;
+        return { ...formTemplate(definition, 0), connection: connection?.name, draft: true, sandbox: Boolean(endpoint?.sandbox),
+          archived: Boolean(record.archived_at), sheetDefaults: { columns, expand, tables } };
+      }) : [],
       campaignPreset: editor ? stringify(campaignRecipe(visible.filter(item => !item.archived_at).map(item => item.published))) : undefined,
-      processings: [...processings.values()].filter(item =>
+      processings: [...processings.values()].filter(item => editor ||
         processingTemplates(item, id => processings.get(id)).every(templateId => visibleIds.has(templateId))).map(item => {
         if (item.scope === 'workbook') {
           const sheets = processingSheets(item);
@@ -209,7 +202,8 @@ class Service {
       const previousIds = new Set(previous ? processingTemplates(previous) : []);
       for (const templateId of processingTemplates(processing)) {
         const record = this.store.template(templateId);
-        demand(record?.published && (!record.archived_at || previousIds.has(templateId)), 'Выберите опубликованный шаблон для каждого источника.');
+        demand((record?.published || previousIds.has(templateId) && record?.draft) && (!record.archived_at || previousIds.has(templateId)),
+          'Выберите опубликованный шаблон для каждого источника.');
       }
       const { bindings } = workbookPlan(processing, id => this.store.processing(id));
       for (const source of processing.sources) {
@@ -220,7 +214,7 @@ class Service {
       demand(!previous || previous.templateId === templateId, 'Создайте отдельную обработку для другого шаблона.');
       const record = this.store.template(templateId);
       demand(previous || !record?.archived_at, 'Восстановите шаблон для создания обработки.');
-      processing = validateProcessing({ ...value, id: processingId, type: previous?.type }, record?.published);
+      processing = validateProcessing({ ...value, id: processingId, type: previous?.type }, record?.published ?? (previous && record?.draft));
     }
     this.store.putProcessing({ ...processing, folder: processingFolder });
     return processingId;
@@ -383,6 +377,17 @@ class Service {
     return { configured: Boolean(stored), expires: stored?.expires ?? null };
   }
 
+  connectionTransfer(user, value) {
+    demand(canConfigure(user), 'Перенос шаблонов доступен настройщику.');
+    return value.targetId ? transferConnection(this.store, value.connectionId, value.targetId)
+      : inspectConnectionTransfer(this.store, value.connectionId);
+  }
+
+  deleteConnection(user, connectionId) {
+    demand(canConfigure(user), 'Удаление подключения доступно настройщику.');
+    deleteEmptyConnection(this.store, connectionId);
+  }
+
   saveDraft(user, raw) {
     demand(canConfigure(user), 'Шаблоны редактирует настройщик.');
     const value = readJson(raw, 'Черновик');
@@ -448,66 +453,36 @@ class Service {
   }
 
   pack(user, selection) {
-    demand(canConfigure(user), 'Пакеты шаблонов экспортирует настройщик.');
-    const records = this.store.templates();
-    const templates = new Map(records.map(item => [item.id, item.published ?? item.draft]));
-    const list = new Map();
-    function add(template) {
-      if (list.has(template.id)) return;
-      list.set(template.id, template);
-      for (const param of template.parameters) {
-        if (param.reference && templates.has(param.reference.templateId)) add(templates.get(param.reference.templateId));
-      }
-    }
-    const connectionIds = new Set();
-    if (selection.templateId) {
-      const entry = templates.get(id(selection.templateId));
-      demand(entry, 'Шаблон отсутствует.');
-      add(entry);
-    } else {
-      const connectionId = id(selection.connectionId);
-      demand(this.store.connection(connectionId), 'Подключение отсутствует.');
-      connectionIds.add(connectionId);
-      for (const record of records) {
-        const template = templates.get(record.id);
-        if (!record.archived_at && template.connectionId === connectionId) add(template);
-      }
-    }
-    for (const template of list.values()) connectionIds.add(template.connectionId);
-    return stringify({
-      format: 'mp-api-config', version: 1,
-      connections: [...connectionIds].map(connectionId => this.store.connection(connectionId)),
-      templates: [...list.values()],
-    }, null, 2);
+    demand(canConfigure(user), 'Пакеты настроек экспортирует настройщик.');
+    return stringify(exportConfig(this.store, user, selection), null, 2);
   }
 
-  import(user, raw) {
-    demand(canConfigure(user), 'Пакеты шаблонов импортирует настройщик.');
-    const document = readJson(raw, 'Пакет');
-    demand(document?.format === 'mp-api-config' && document.version === 1 && Array.isArray(document.connections) &&
-      Array.isArray(document.templates) && document.connections.length <= 100 && document.templates.length <= 1000,
-    'Формат пакета не поддерживается.');
-    const connectionMap = new Map(document.connections.map(item => [id(item.id), validateConnection({
-      ...item, id: randomUUID(), policyId: item.policyId ?? item.id,
-    })]));
-    const templateMap = new Map(document.templates.map(item => [id(item.id), randomUUID()]));
-    demand(connectionMap.size === document.connections.length && templateMap.size === document.templates.length,
-      'Идентификаторы в пакете повторяются.');
-    const requests = document.templates.map(item => {
-      const connection = connectionMap.get(item.connectionId);
-      demand(connection, 'В пакете отсутствует подключение шаблона.');
-      const parameters = item.parameters?.map(param => param.reference ? {
-        ...param, reference: { ...param.reference, templateId: templateMap.get(param.reference.templateId) },
-      } : param);
-      return validateTemplate({ ...item, id: templateMap.get(item.id), connectionId: connection.id, parameters }, connection);
+  inspectImport(user, raw) {
+    demand(canConfigure(user), 'Пакеты настроек импортирует настройщик.');
+    return importOverview(this.store, readConfig(raw));
+  }
+
+  previewImport(user, raw, options) {
+    demand(canConfigure(user), 'Пакеты настроек импортирует настройщик.');
+    return planImport(this.store, user, readConfig(raw), options, true).preview;
+  }
+
+  import(user, raw, options) {
+    demand(canConfigure(user), 'Пакеты настроек импортирует настройщик.');
+    const pack = readConfig(raw);
+    const plan = this.store.transaction(() => {
+      const prepared = planImport(this.store, user, pack, options);
+      applyImport(this.store, prepared);
+      return prepared;
     });
-    const graph = new Map(requests.map(item => [item.id, item]));
-    for (const item of requests) validateGraph(item, graph);
-    this.store.transaction(() => {
-      for (const connection of connectionMap.values()) this.store.putConnection(connection);
-      for (const template of requests) this.store.putDraft(template);
-    });
-    return { connections: connectionMap.size, templates: requests.length };
+    return { connections: pack.connections.size, templates: pack.templates.size, processings: pack.processings.size, jobs: pack.jobs.size,
+      connectionIds: plan.links.filter(link => link[0] === 'connection').map(link => link[4]),
+      created: Object.fromEntries(['connections', 'templates', 'processings', 'jobs'].map(kind => [kind,
+        plan.preview[kind].filter(item => item.action === 'copy').length])),
+      jobResults: plan.links.filter(link => link[0] === 'job').map(link => {
+        const record = this.store.job(link[4]);
+        return { name: record.value.name, issues: this.jobIssues(this.store.user(record.owner), record.value) };
+      }) };
   }
 
   source(user, entry, draft = false, runDay = new Date()) {
@@ -572,11 +547,54 @@ class Service {
     return sources.length === outputCount ? { sources } : { sources, order };
   }
 
+  jobIssues(owner, job) {
+    const issues = new Set();
+    const records = new Map();
+    const workbook = job.workbookProcessingId && this.store.processing(job.workbookProcessingId);
+    const required = new Set(job.entries.map(entry => entry.templateId));
+    if (workbook) for (const key of processingTemplates(workbook, key => this.store.processing(key))) required.add(key);
+    for (const key of required) {
+      const record = this.store.template(key);
+      records.set(key, record);
+      const configured = record?.published ?? record?.draft;
+      if (!record?.published || record.version < (job.importedVersions?.[key] ?? 0)) {
+        issues.add(configured ? `Опубликуйте шаблон «${configured.name}».` : 'Выберите доступный шаблон запроса.');
+      }
+      for (const { reference } of configured?.parameters ?? []) if (reference) required.add(reference.templateId);
+    }
+    for (const entry of job.entries) {
+      const record = records.get(entry.templateId);
+      if (!record?.published) continue;
+      try {
+        const { sources } = this.planSources(owner, [entry], false, new Date());
+        for (const source of sources) {
+          const { profile } = profileFor(source);
+          if (profile?.headers.length && (!source.secretId || source.secretExpires && source.secretExpires <= Date.now())) {
+            issues.add(`Настройте авторизацию «${source.connection.name}» для шаблона «${source.template.name}».`);
+          }
+        }
+      } catch (error) {
+        if (!(error instanceof InputError)) throw error;
+        issues.add(`${record.published.name}. ${error.message}`);
+      }
+    }
+    if (job.workbookProcessingId && !issues.size) {
+      try {
+        this.workbookFor(owner, job.workbookProcessingId, job.entries.map(entry => ({ template: records.get(entry.templateId).published })));
+      } catch (error) {
+        if (!(error instanceof InputError)) throw error;
+        issues.add(error.message);
+      }
+    }
+    return [...issues];
+  }
+
   saveJob(user, value) {
     const jobId = value.id ? id(value.id) : randomUUID();
     const existing = this.store.job(jobId);
     demand(!existing || (existing.deleted_at === null && safeToSee(user, existing.owner)), 'Выгрузка недоступна.');
     const owner = existing ? this.store.user(existing.owner) : user;
+    const imported = existing?.value.imported === true;
     demand(Array.isArray(value.entries) && value.entries.length > 0 && value.entries.length <= 30, 'Выберите от 1 до 30 источников.');
     const previousEntries = new Map();
     for (const entry of existing?.value.entries ?? []) {
@@ -584,15 +602,20 @@ class Service {
     }
     const entries = value.entries.map(item => {
       const entry = { templateId: id(item.templateId), environment: item.environment ?? 'production', values: item.values ?? '{}' };
-      if (this.store.template(entry.templateId)?.archived_at) {
+      const record = this.store.template(entry.templateId);
+      if (record?.archived_at) {
         const count = previousEntries.get(entry.templateId) ?? 0;
         demand(count > 0, 'Восстановите шаблон для добавления нового источника.');
         previousEntries.set(entry.templateId, count - 1);
       }
+      if (imported) {
+        demand(record && ['production', 'sandbox'].includes(entry.environment), 'Выберите шаблон и среду API.');
+        entry.values = stringify(jobValues(entry.values));
+      }
       if (item.processingId) entry.processingId = id(item.processingId);
       return entry;
     });
-    const { sources } = this.planSources(owner, entries, false, new Date());
+    const { sources } = !imported || value.campaignReport === true ? this.planSources(owner, entries, false, new Date()) : {};
     demand(['xlsx', 'csv'].includes(value.format), 'Выберите XLSX или CSV.');
     const schedule = validateSchedule(value.schedule);
     const exportDirectory = value.exportDirectory ?? existing?.value.exportDirectory ?? '';
@@ -600,17 +623,25 @@ class Service {
       (!exportDirectory || path.isAbsolute(exportDirectory) && !exportDirectory.includes('\0')), 'Укажите полный путь к папке сохранения.');
     const job = { id: jobId, name: text(value.name, 'название выгрузки'), folder: folder(value.folder),
       entries, format: value.format, schedule,
-      ...(exportDirectory ? { exportDirectory: path.resolve(exportDirectory) } : {}) };
+      ...(exportDirectory ? { exportDirectory: path.resolve(exportDirectory) } : {}),
+      ...(imported ? { imported: true, importedVersions: existing.value.importedVersions,
+        ...(!schedule && existing.value.importedSchedule ? { importedSchedule: existing.value.importedSchedule } : {}) } : {}) };
     let createdProcessing;
     if (value.workbookProcessingId) {
-      const { processing } = this.workbookFor(owner, value.workbookProcessingId, sources);
-      job.workbookProcessingId = processing.id;
+      const key = id(value.workbookProcessingId);
+      if (imported) demand(this.store.processing(key)?.scope === 'workbook', 'Выберите обработку всей выгрузки.');
+      else this.workbookFor(owner, key, sources);
+      job.workbookProcessingId = key;
     } else if (value.campaignReport === true) {
       planCampaignReport(sources);
       const recipe = campaignRecipe(sources.filter(source => !source.isDependency).map(source => source.template));
       demand(recipe, 'Выберите подходящие шаблоны для «Свода РК».');
       createdProcessing = validateWorkbook({ ...recipe, id: randomUUID() });
       job.workbookProcessingId = createdProcessing.id;
+    }
+    if (imported && schedule && !createdProcessing) {
+      const [issue] = this.jobIssues(owner, job);
+      demand(!issue, issue);
     }
     const unchanged = JSON.stringify(existing?.value.schedule ?? null) === JSON.stringify(schedule);
     this.store.transaction(() => {
@@ -632,6 +663,10 @@ class Service {
       const job = this.store.job(id(value.jobId));
       demand(job && job.deleted_at === null && safeToSee(user, job.owner), 'Выгрузка недоступна.');
       const actor = this.store.user(job.owner);
+      if (job.value.imported) {
+        const [issue] = this.jobIssues(actor, job.value);
+        demand(!issue, issue);
+      }
       const snapshot = { format: job.value.format, ...this.planSources(actor, job.value.entries, false, runDay),
         exportDirectory: job.value.exportDirectory,
         scheduledFor: value.scheduledFor ?? null };

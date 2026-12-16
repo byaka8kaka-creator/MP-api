@@ -641,5 +641,5 @@ async function prune(store, now = Date.now()) {
   }
 }
 
-module.exports = { exportRun, generalLog, logEvent, logTail, pageFile, preview, previewProcessing, prune, readSample, records,
+module.exports = { exportRun, fileName, generalLog, logEvent, logTail, pageFile, preview, previewProcessing, prune, readSample, records,
   referenceValues, runLog, sample, saveSample, writePage };
