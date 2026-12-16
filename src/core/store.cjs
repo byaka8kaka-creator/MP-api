@@ -2,6 +2,7 @@ const { randomBytes, randomUUID, scryptSync, timingSafeEqual } = require('node:c
 const { mkdirSync } = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
+const { runCalendar } = require('./dates.cjs');
 const { parseJson, stringify } = require('./json.cjs');
 const { demand, positive, text, validateConnection, validateTemplate } = require('./model.cjs');
 const presets = require('./presets.cjs');
@@ -344,7 +345,7 @@ class Store {
     this.db.prepare(`
       INSERT INTO runs (id, job_id, owner, state, kind, name, created, updated, snapshot, progress)
       VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, '{}')
-    `).run(id, jobId, owner, kind, name, now, now, stringify(snapshot));
+    `).run(id, jobId, owner, kind, name, now, now, stringify({ ...snapshot, calendar: runCalendar(now) }));
     return id;
   }
 

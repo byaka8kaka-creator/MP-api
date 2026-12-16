@@ -431,7 +431,7 @@ function defaults(template) {
     `  ${JSON.stringify(item.name)}: ${item.defaultJson}`).join(',\n') + '\n}';
 }
 
-function dateValue(param, update) {
+function dateValue(param, update, modeLabel = `Тип даты — ${param.label}`) {
   const timed = param.type === 'datetime';
   const mode = select([['fixed', 'Фиксированная'], ['relative', 'Относительно дня запуска']]);
   const fixed = input('', timed ? { placeholder: '2026-05-12T09:00:00+03:00' } : { type: 'date' });
@@ -468,7 +468,7 @@ function dateValue(param, update) {
   });
   for (const control of [fixed, days, clock]) control.addEventListener('input', save);
   return {
-    node: stack(field(`Тип даты — ${param.label}`, mode), fixedField, movingFields),
+    node: stack(field(modeLabel, mode), fixedField, movingFields),
     set(fragment) {
       let value;
       try { value = fragment && JSON.parse(fragment); } catch { value = undefined; }

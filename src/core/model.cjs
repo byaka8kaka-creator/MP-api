@@ -1,4 +1,5 @@
 const { Headers } = globalThis;
+const { dateMs, localDate, shiftDate } = require('./dates.cjs');
 const { InputError, clone, get, integer, isLosslessNumber, object, pathParts, scalarText, set, stringify } = require('./json.cjs');
 
 const DAY = 86_400_000;
@@ -107,12 +108,6 @@ function validateConnection(value) {
   const policyId = value.policyId === undefined ? id(value.id) : id(value.policyId);
   return { id: id(value.id), policyId, name: text(value.name, 'имя подключения'), account: text(value.account ?? 'seller', 'область лимитов'),
     endpoints, profiles, limits: limitRules(value.limits) };
-}
-
-function dateMs(value) {
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return NaN;
-  const time = Date.parse(`${value}T00:00:00.000Z`);
-  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value ? time : NaN;
 }
 
 function parameter(value, depth = 0) {
@@ -408,16 +403,15 @@ function resolveDates(value, spec, runDay) {
     const timed = spec.type === 'datetime';
     demand(Number.isSafeInteger(value.daysFromRun) && Object.keys(value).every(key =>
       key === 'daysFromRun' || (timed && key === 'time')), 'Введите целое смещение даты в днях.');
-    const calendar = new Date(0);
-    calendar.setUTCFullYear(runDay.getFullYear(), runDay.getMonth(), runDay.getDate() + value.daysFromRun);
-    demand(Number.isFinite(calendar.getTime()) && calendar.getUTCFullYear() >= 1 && calendar.getUTCFullYear() <= 9999,
-      'Смещение выводит дату за допустимый диапазон.');
-    if (!timed) return calendar.toISOString().slice(0, 10);
+    const calendar = shiftDate(localDate(runDay), value.daysFromRun);
+    demand(calendar, 'Смещение выводит дату за допустимый диапазон.');
+    if (!timed) return calendar;
     demand(typeof value.time === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(value.time),
       'Укажите время динамической даты в формате ЧЧ:ММ.');
     const [hours, minutes, seconds = 0] = value.time.split(':').map(Number);
+    const [year, month, day] = calendar.split('-').map(Number);
     const local = new Date(runDay);
-    local.setFullYear(calendar.getUTCFullYear(), calendar.getUTCMonth(), calendar.getUTCDate());
+    local.setFullYear(year, month - 1, day);
     local.setHours(hours, minutes, seconds, 0);
     return local.toISOString();
   }

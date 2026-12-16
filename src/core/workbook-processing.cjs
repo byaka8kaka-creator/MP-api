@@ -1,6 +1,6 @@
 const { InputError, get, integer, isLosslessNumber, object, pathParts, scalarText, stringify } = require('./json.cjs');
 const { columns, demand, id, positive, text } = require('./model.cjs');
-const { recordSample, stepRows, validateStep } = require('./processings.cjs');
+const { processingSteps, recordSample, stepRows, validateStep } = require('./processings.cjs');
 
 const rowSteps = ['filter', 'validate', 'expandArray', 'expandObjects', 'copy'];
 
@@ -295,12 +295,12 @@ function handleRowError(error, step, trace) {
   if (step.onError !== 'skip') throw new InputError(`${step.output}. ${error.message}`);
 }
 
-function workbookExecutor(processing, readSource, preview) {
+function workbookExecutor(processing, readSource, { calendar, preview } = {}) {
   const datasets = new Map();
   const stages = [];
-  function add(alias, factory, type) {
+  function add(alias, factory, type, comparisonDate) {
     const trace = preview ? { alias, type, input: type === 'source' ? undefined : 0, rows: 0, errors: 0,
-      unmatched: 0, conflicts: 0, samples: [], used: false } : null;
+      unmatched: 0, conflicts: 0, samples: [], used: false, ...(comparisonDate ? { comparisonDate } : {}) } : null;
     if (trace) stages.push(trace);
     datasets.set(alias, async function* () {
       const observe = trace && !trace.used ? trace : null;
@@ -312,7 +312,7 @@ function workbookExecutor(processing, readSource, preview) {
     });
   }
   for (const source of processing.sources) add(source.alias, () => readSource(source), 'source');
-  for (const step of processing.steps) {
+  for (const step of processingSteps(processing, calendar)) {
     let lookup;
     add(step.output, async function* (trace) {
       const input = datasets.get(step.input)();
@@ -327,7 +327,7 @@ function workbookExecutor(processing, readSource, preview) {
         try { yield* transform(row, step, context); }
         catch (error) { handleRowError(error, step, trace); }
       }
-    }, step.type);
+    }, step.type, step.valueType === 'date' ? step.value : undefined);
   }
   return { stages, rows: alias => datasets.get(alias)() };
 }

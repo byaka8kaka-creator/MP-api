@@ -65,16 +65,39 @@ function stepControls(step, lookup) {
   switch (step.type) {
     case 'filter': {
       const path = input(step.path ?? '', { placeholder: 'dailyStats' });
-      const operator = select([['present', 'Поле присутствует'], ['arrayNotEmpty', 'Массив содержит элементы'],
-        ['notBlank', 'Текст заполнен'], ['equals', 'Равно'], ['notEquals', 'Не равно']], step.operator ?? 'present');
-      const compare = () => ['equals', 'notEquals'].includes(operator.value);
+      const equality = [['equals', 'Равно'], ['notEquals', 'Не равно']];
+      const jsonOperators = [['present', 'Поле присутствует'], ['arrayNotEmpty', 'Массив содержит элементы'],
+        ['notBlank', 'Текст заполнен'], ...equality];
+      const dateOperators = [...equality, ['after', 'Больше (позже)'], ['before', 'Меньше (раньше)']];
+      const valueType = select([['json', 'Значение (JSON)'], ['date', 'Дата']], step.valueType ?? 'json');
+      const operator = select([]);
       const target = textarea(pretty(step.value ?? null), 2, 'Значение для сравнения');
       const comparison = field('Значение (JSON)', target);
-      comparison.hidden = !compare();
-      operator.addEventListener('change', () => { comparison.hidden = !compare(); });
-      return { node: stack(fields(pick('Путь к полю', path), field('Условие', operator)), comparison),
-        value: fieldsOnly => ({ path: path.value, operator: operator.value,
-          ...(!fieldsOnly && compare() ? { value: editedJson(target.value, 'Значение для сравнения') } : {}) }) };
+      let dateFragment = pretty(step.valueType === 'date' ? step.value : { daysFromRun: 0 });
+      const date = dateValue({ label: 'Дата', type: 'date' }, value => { dateFragment = value; }, 'Дата сравнения');
+      date.set(dateFragment);
+
+      function showValue() {
+        date.node.hidden = valueType.value !== 'date';
+        comparison.hidden = valueType.value === 'date' || !['equals', 'notEquals'].includes(operator.value);
+      }
+      function showOperators(previous) {
+        const options = valueType.value === 'date' ? dateOperators : jsonOperators;
+        operator.replaceChildren(...options.map(([value, name]) => h('option', { value }, name)));
+        operator.value = options.some(([value]) => value === previous) ? previous : options[0][0];
+        showValue();
+      }
+      showOperators(step.operator);
+      valueType.addEventListener('change', () => showOperators(operator.value));
+      operator.addEventListener('change', showValue);
+      return { node: stack(fields(pick('Путь к полю', path), field('Тип сравнения', valueType)),
+        field('Условие', operator), comparison, date.node),
+      value: fieldsOnly => {
+        const config = { path: path.value, operator: operator.value };
+        if (valueType.value === 'date') return { ...config, valueType: 'date',
+          ...(!fieldsOnly && dateFragment ? { value: editedJson(dateFragment, 'Дата сравнения') } : {}) };
+        return { ...config, ...(!fieldsOnly && !comparison.hidden ? { value: editedJson(target.value, 'Значение для сравнения') } : {}) };
+      } };
     }
     case 'validate': {
       const checks = processingList(step.checks ?? [{}], check => {
@@ -163,7 +186,8 @@ function showProcessingPreview(result) {
   ];
   return stack(result.error && h('p', { class: 'notice error' }, result.error),
     table(['Шаг', 'На входе', 'На выходе', 'Ошибки'], stages.map(stage => h('tr', {},
-      h('td', {}, stage.title), h('td', {}, stage.input === undefined ? '—' : number.format(stage.input)),
+      h('td', {}, stage.title, stage.comparisonDate && h('div', { class: 'caption' }, `Дата сравнения ${stage.comparisonDate}`)),
+      h('td', {}, stage.input === undefined ? '—' : number.format(stage.input)),
       h('td', {}, number.format(stage.rows)), h('td', {}, stage.errors ? number.format(stage.errors) : '—')))),
     stages.filter(stage => stage.samples.length).map(stage => h('details', { class: 'fold' },
       h('summary', {}, `${stage.title} · образец`), h('pre', { class: 'pre mono' }, stage.samples.join('\n\n')))));

@@ -7,6 +7,7 @@ const { createInterface } = require('node:readline');
 const { finished, pipeline } = require('node:stream/promises');
 const { promisify } = require('node:util');
 const ExcelJS = require('exceljs');
+const { runCalendar } = require('./dates.cjs');
 const { InputError, get, inferShape, isLosslessNumber, object, parseJson, publicValue, scalarText, stringify } = require('./json.cjs');
 const { batches, demand } = require('./model.cjs');
 const { processingRows, processingSteps, recordSample } = require('./processings.cjs');
@@ -116,8 +117,12 @@ async function* records(store, run, sourceIndex, signal, options) {
   }
 }
 
+function calendarForRun(run) {
+  return run.snapshot.calendar ?? runCalendar(run.created);
+}
+
 async function* outputRecords(store, run, index, processing = run.snapshot.sources[index]?.processing) {
-  const steps = processing ? processingSteps(processing) : null;
+  const steps = processing ? processingSteps(processing, calendarForRun(run)) : null;
   for await (const record of records(store, run, index)) {
     if (steps) yield* processingRows(steps, record);
     else yield record;
@@ -126,9 +131,10 @@ async function* outputRecords(store, run, index, processing = run.snapshot.sourc
 
 async function previewProcessing(store, run, index, processing, workbook) {
   if (processing.scope === 'workbook') return previewWorkbook(store, run, workbook ?? planForRun(store, run, processing));
-  const steps = processingSteps(processing);
+  const steps = processingSteps(processing, calendarForRun(run));
   const input = { rows: 0, samples: [] };
-  const stages = steps.map(step => ({ type: step.type, input: 0, rows: 0, errors: 0, samples: [] }));
+  const stages = steps.map(step => ({ type: step.type, input: 0, rows: 0, errors: 0, samples: [],
+    ...(step.valueType === 'date' ? { comparisonDate: step.value } : {}) }));
   const output = { rows: 0, samples: [] };
   let error;
   try {
@@ -275,6 +281,7 @@ function planForRun(store, run, processing) {
 
 function workbookTables(store, run, plan, preview = false) {
   const { processing } = plan;
+  const calendar = calendarForRun(run);
   const prepared = new Map();
   const executors = new Map();
   let temporary;
@@ -304,7 +311,7 @@ function workbookTables(store, run, plan, preview = false) {
       let rows;
       if (processing.scope === 'workbook') {
         if (!executors.has(key)) executors.set(key, workbookExecutor(processing,
-          source => readSource(dependency.bindings[source.alias], source, true)));
+          source => readSource(dependency.bindings[source.alias], source, true), { calendar }));
         rows = executors.get(key).rows(sheet.input);
       } else {
         requireSourceRows(dependency.sourceIndex);
@@ -327,7 +334,7 @@ function workbookTables(store, run, plan, preview = false) {
     }
   }
 
-  const executor = workbookExecutor(processing, source => readSource(plan.bindings[source.alias], source, false), preview);
+  const executor = workbookExecutor(processing, source => readSource(plan.bindings[source.alias], source, false), { calendar, preview });
   const definitions = processing.sheets.map(sheet => ({
     name: sheet.name, headers: sheet.columns.map(column => column.name),
     rows: tabularRows(executor.rows(sheet.input), sheet.columns, sheet.expand, sheet.separate), rowCount: 0,

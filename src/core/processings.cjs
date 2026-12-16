@@ -1,3 +1,4 @@
+const { calendarDate, calendarFormatter, shiftDate } = require('./dates.cjs');
 const { InputError, get, object, pathParts, stringify } = require('./json.cjs');
 const { columns, dateMs, demand, id, text } = require('./model.cjs');
 
@@ -112,7 +113,17 @@ function validateStep(step) {
   const config = { type: step.type, onError };
   switch (step.type) {
     case 'filter': {
-      const { operator, value } = step;
+      const { operator, value, valueType } = step;
+      if (valueType === 'date') {
+        demand(['equals', 'notEquals', 'before', 'after'].includes(operator), 'Выберите условие сравнения дат.');
+        if (object(value)) {
+          demand(Object.keys(value).length === 1 && Number.isSafeInteger(value.daysFromRun), 'Введите целое смещение даты в днях.');
+        } else {
+          demand(Number.isFinite(dateMs(value)) && !value.startsWith('0000-'), 'Укажите дату сравнения в формате ГГГГ-ММ-ДД.');
+        }
+        return { ...config, path: fieldPath(step.path), operator, valueType, value };
+      }
+      demand(valueType === undefined || valueType === 'json', 'Выберите тип сравнения.');
       demand(['present', 'notBlank', 'arrayNotEmpty', 'equals', 'notEquals'].includes(operator), 'Укажите условие фильтра.');
       const comparison = operator === 'equals' || operator === 'notEquals';
       demand(!comparison || value !== undefined, 'Укажите значение для сравнения.');
@@ -163,10 +174,21 @@ function validateProcessing(value, template) {
     }), columns: output };
 }
 
-function processingSteps(processing) {
-  if (processing.steps) return processing.steps;
-  demand(Object.hasOwn(kinds, processing.type), 'Такой вид обработки не поддерживается.');
-  return kinds[processing.type].steps;
+function processingSteps(processing, calendar) {
+  let steps = processing.steps;
+  if (!steps) {
+    demand(Object.hasOwn(kinds, processing.type), 'Такой вид обработки не поддерживается.');
+    steps = kinds[processing.type].steps;
+  }
+  if (!calendar) return steps;
+  let formatter;
+  return steps.map(step => {
+    if (step.type !== 'filter' || step.valueType !== 'date') return step;
+    const value = object(step.value) ? shiftDate(calendar.date, step.value.daysFromRun) : step.value;
+    demand(value, `Смещение даты для поля «${step.path}» выходит за допустимый диапазон.`);
+    formatter ??= calendarFormatter(calendar.timeZone);
+    return { ...step, value, formatter };
+  });
 }
 
 function matchesFilter(row, step) {
@@ -176,6 +198,13 @@ function matchesFilter(row, step) {
   if (step.operator === 'arrayNotEmpty') {
     demand(value == null || Array.isArray(value), `Поле «${step.path}» должно быть массивом.`);
     return Boolean(value?.length);
+  }
+  if (step.valueType === 'date') {
+    const date = calendarDate(value, step.formatter);
+    demand(date, `В поле «${step.path}» отсутствует корректная дата.`);
+    if (step.operator === 'before') return date < step.value;
+    if (step.operator === 'after') return date > step.value;
+    return step.operator === 'equals' ? date === step.value : date !== step.value;
   }
   const equal = value !== undefined && stringify(value) === stringify(step.value);
   return step.operator === 'equals' ? equal : !equal;

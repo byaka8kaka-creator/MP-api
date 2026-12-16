@@ -8,6 +8,7 @@ const { test } = require('node:test');
 const { promisify } = require('node:util');
 const ExcelJS = require('exceljs');
 const { exportRun, logTail, previewProcessing, prune, runLog, sample, writePage } = require('../src/core/datasets.cjs');
+const { calendarDate, calendarFormatter } = require('../src/core/dates.cjs');
 const { parseJson, stringify } = require('../src/core/json.cjs');
 const { LimitScheduler } = require('../src/core/limits.cjs');
 const { batches, inputValues, requestFor, validateConnection, validateTemplate } = require('../src/core/model.cjs');
@@ -1443,6 +1444,95 @@ test('редактируемые шаги показывают счётчики,
   assert.match(stopped.error, /Шаг 3/);
   assert.throws(() => service.saveProcessing(user, { ...config, steps: [{ type: 'validate', checks: [] }] }), /Шаг 1/);
   assert.equal(fx.requests.length, 1);
+});
+
+test('календарный день читается из дат, ISO-времени и распространённых меток API', () => {
+  const moscow = calendarFormatter('Europe/Moscow');
+  const cases = [
+    ['2020-02-02T14:30:30+03:00', '2020-02-02'],
+    ['2025-01-01', '2025-01-01'],
+    ['2022-05-04T07:56:29Z', '2022-05-04'],
+    ['2024-12-31T21:00:00.123456Z', '2025-01-01'],
+    ['2025-01-01T01:00:00+0700', '2024-12-31'],
+    ['01.01.2025 09:30:00', '2025-01-01'],
+    ['01-01-2025', '2025-01-01'],
+    ['2025/01/01', '2025-01-01'],
+    ['2025-01-01 09:30:00', '2025-01-01'],
+    [1735678800, '2025-01-01'],
+    ['1735678800000', '2025-01-01'],
+    ['2024-02-29', '2024-02-29'],
+  ];
+  for (const [value, expected] of cases) assert.equal(calendarDate(value, moscow), expected, String(value));
+  for (const value of [null, undefined, '', false, 12, '02/03/2025', '2025-02-29', '2025-02-30T12:00:00Z', '2025-01-01T13:02:60Z']) {
+    assert.equal(calendarDate(value, moscow), undefined, String(value));
+  }
+});
+
+test('фильтр дат использует сохранённый день запуска в обеих областях обработки', async t => {
+  const timeZone = process.env.TZ;
+  t.after(() => { if (timeZone === undefined) delete process.env.TZ; else process.env.TZ = timeZone; });
+  const dates = ['2025-01-01', '2025-01-01T14:30:30+03:00', '2024-12-31T21:00:00Z', '2024-12-31T20:59:59Z',
+    '2025-01-03T08:30:15Z', '2025-01-04', '2025-02-30', undefined, null];
+  const fx = await fixture(t, ({ url }) => ({ body: JSON.stringify(url.searchParams.get('next') === '0'
+    ? { orders: dates.map((date, index) => ({ id: index + 1, date })), next: 1 }
+    : { orders: [], next: 0 }) }));
+  const { service, store, user } = fx;
+  const filter = { type: 'filter', path: 'date', valueType: 'date', operator: 'equals', value: { daysFromRun: 0 }, onError: 'skip' };
+  const config = { name: 'Фильтр по датам', templateId: 'wb-orders', steps: [filter], columns: [{ path: 'id', name: 'ID' }] };
+  const sourceProcessingId = service.saveProcessing(user, config);
+  const jobId = service.saveJob(user, { name: 'Заказы за день', format: 'csv', entries: [{ templateId: 'wb-orders', processingId: sourceProcessingId }] });
+  process.env.TZ = 'Europe/Moscow';
+  const runId = service.createRun(user, { kind: 'job', jobId }, Date.parse('2024-12-31T21:30:00Z'));
+  assert.deepEqual(store.run(runId).snapshot.calendar, { date: '2025-01-01', timeZone: 'Europe/Moscow' });
+
+  process.env.TZ = 'UTC';
+  await fx.run(runId);
+  const run = store.run(runId);
+  assert.equal(run.state, 'completed', run.progress.exportError);
+  const outputCsv = result => fs.readFile(savedFile(result.path, result.files, '01-Фильтр по датам.csv'), 'utf8');
+  const expectedCsv = '\ufeffID\r\n1\r\n2\r\n3\r\n';
+  assert.equal(await outputCsv({ path: run.progress.exportPath, files: run.progress.exportFiles }), expectedCsv);
+  async function inspect(step) {
+    const form = service.processingPreview(user, { ...config, runId, source: 0, steps: [step] });
+    return previewProcessing(store, run, form.sourceIndex, form.processing);
+  }
+  const cases = [
+    ['equals', { daysFromRun: 0 }, '2025-01-01', [1, 2, 3]],
+    ['notEquals', { daysFromRun: 0 }, '2025-01-01', [4, 5, 6]],
+    ['after', { daysFromRun: 2 }, '2025-01-03', [6]],
+    ['before', { daysFromRun: 0 }, '2025-01-01', [4]],
+    ['equals', { daysFromRun: -1 }, '2024-12-31', [4]],
+    ['equals', '2025-01-03', '2025-01-03', [5]],
+  ];
+  for (const [operator, value, comparisonDate, expected] of cases) {
+    const preview = await inspect({ ...filter, operator, value });
+    assert.equal(preview.error, undefined);
+    assert.equal(preview.stages[0].comparisonDate, comparisonDate);
+    assert.equal(preview.stages[0].errors, 3);
+    assert.deepEqual(preview.output.samples.map(row => JSON.parse(row).ID), expected);
+  }
+  assert.match((await inspect({ ...filter, onError: 'stop' })).error, /Шаг 1.*корректная дата/);
+  const json = await inspect({ ...filter, valueType: undefined, value: '2025-01-01' });
+  assert.deepEqual(json.output.samples.map(row => JSON.parse(row).ID), [1]);
+  assert.throws(() => service.saveProcessing(user, { ...config, steps: [{ ...filter, value: { daysFromRun: 0.5 } }] }), /целое смещение/);
+
+  const workbookConfig = { name: 'Заказы позже выбранной даты', scope: 'workbook', sources: [{ alias: 'orders', templateId: 'wb-orders' }],
+    steps: [{ ...filter, input: 'orders', output: 'filtered', operator: 'after', value: { daysFromRun: 2 } }],
+    sheets: [{ name: 'Заказы', input: 'filtered', columns: config.columns }] };
+  const workbookId = service.saveProcessing(user, workbookConfig);
+  const workbook = service.processingFromRun(user, run, { workbook: true, processingId: workbookId });
+  const preview = await previewProcessing(store, run, undefined, workbook.processing, workbook.workbook);
+  assert.equal(preview.stages[1].comparisonDate, '2025-01-03');
+  assert.deepEqual(preview.sheets[0].samples.map(row => JSON.parse(row).ID), [6]);
+  const saved = await exportRun(store, run, 'xlsx', workbook);
+  const book = new ExcelJS.Workbook();
+  await book.xlsx.readFile(savedFile(saved.path, saved.files, '.xlsx'));
+  assert.equal(book.getWorksheet('Заказы').getCell('A2').value, 6);
+  assert.equal(book.getWorksheet('Заказы').rowCount, 2);
+
+  service.saveProcessing(user, { ...config, id: sourceProcessingId, steps: [{ ...filter, value: { daysFromRun: 2 } }] });
+  assert.equal(await outputCsv(await exportRun(store, run, 'csv')), expectedCsv);
+  assert.equal(fx.requests.length, 2);
 });
 
 test('выбор полей по образцу учитывает вложенные записи, входы шагов и выходные колонки', async t => {

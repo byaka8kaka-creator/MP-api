@@ -260,7 +260,8 @@ function showWorkbookPreview(result) {
     (workbookStepNames[stage.type] ?? stepNames[stage.type])}` }));
   return stack(result.error && h('p', { class: 'notice error' }, result.error),
     table(['Набор и шаг', 'На входе', 'На выходе', 'Без совпадения', 'Конфликты', 'Ошибки'], stages.map(stage => h('tr', {},
-      h('td', {}, stage.title), ...[stage.input, stage.rows, stage.unmatched, stage.conflicts, stage.errors]
+      h('td', {}, stage.title, stage.comparisonDate && h('div', { class: 'caption' }, `Дата сравнения ${stage.comparisonDate}`)),
+      ...[stage.input, stage.rows, stage.unmatched, stage.conflicts, stage.errors]
         .map(value => h('td', {}, stage.used && value !== undefined ? number.format(value) : '—'))))),
     result.sheets.length > 0 && table(['Лист результата', 'Строк'], result.sheets.map(sheet => h('tr', {},
       h('td', {}, sheet.name), h('td', {}, number.format(sheet.rows))))),
