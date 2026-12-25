@@ -15,7 +15,8 @@ const { batches, inputValues, requestFor, validateConnection, validateTemplate }
 const { ProcessingFieldLists } = require('../src/core/processing-fields.cjs');
 const { CLUSTERS_COLUMNS, FUNNEL_COLUMNS, FUNNEL_PATH } = require('../src/core/processings.cjs');
 const { executeRun } = require('../src/core/runner.cjs');
-const { DEFER_MS, scheduleDecision } = require('../src/core/schedule.cjs');
+const { DEFER_MS, latestSlot, scheduleDecision, validateSchedule } = require('../src/core/schedule.cjs');
+const { scheduleTimes } = require('../src/schedule-times.js');
 const { Service } = require('../src/core/service.cjs');
 const { START_PASSWORD, Store } = require('../src/core/store.cjs');
 
@@ -634,6 +635,43 @@ test('лимиты общие для шаблонов и учитывают па
   assert.equal(waited.at(-1), 10_000);
 });
 
+test('расписание сохраняет обычный формат и проверяет границы повторов', () => {
+  const once = { days: [1, 3], time: '08:15' };
+  assert.equal(validateSchedule(null), null);
+  assert.deepEqual(validateSchedule({ ...once, days: [3, 1, 1] }), once);
+  assert.deepEqual(scheduleTimes(once).times, ['08:15']);
+  const repeat = { ...once, intervalHours: 3, endTime: '17:15' };
+  assert.deepEqual(validateSchedule(repeat), repeat);
+  assert.deepEqual(scheduleTimes(repeat).times, ['08:15', '11:15', '14:15', '17:15']);
+  assert.deepEqual(scheduleTimes({ ...repeat, endTime: '17:14' }).times, ['08:15', '11:15', '14:15']);
+  const hourly = scheduleTimes({ time: '00:00', intervalHours: 1 }).times;
+  assert.equal(hourly.length, 24);
+  assert.equal(hourly.at(-1), '23:00');
+  for (const intervalHours of [0, -1, 1.5, 24, NaN, '3', null, undefined]) {
+    assert.throws(() => validateSchedule({ ...repeat, intervalHours }), /интервал/);
+  }
+  for (const endTime of ['24:00', '07:15', '08:15', '12:60', '', null]) {
+    assert.throws(() => validateSchedule({ ...repeat, endTime }), /Окончание/);
+  }
+  assert.throws(() => validateSchedule({ ...repeat, endTime: '11:14' }), /один запуск/);
+  assert.throws(() => validateSchedule({ ...repeat, days: [] }), /дни недели/);
+});
+
+test('повторы привязаны к часам выбранного дня и не переносятся за полночь', () => {
+  const slot = (day, hour, minute = 0) => new Date(2026, 10, day, hour, minute).valueOf();
+  const schedule = { days: [1, 3], time: '06:20', intervalHours: 5, endTime: '20:00' };
+  assert.equal(latestSlot(schedule, slot(16, 6, 19)), slot(11, 16, 20));
+  assert.equal(latestSlot(schedule, slot(16, 6, 20)), slot(16, 6, 20));
+  assert.equal(latestSlot(schedule, slot(16, 11, 19)), slot(16, 6, 20));
+  assert.equal(latestSlot(schedule, slot(16, 11, 20)), slot(16, 11, 20));
+  assert.equal(latestSlot(schedule, slot(16, 23, 59)), slot(16, 16, 20));
+  assert.equal(latestSlot(schedule, slot(17, 15)), slot(16, 16, 20));
+  assert.equal(latestSlot(schedule, slot(18, 6, 20)), slot(18, 6, 20));
+  const midnight = { days: [1, 2], time: '00:00', intervalHours: 1 };
+  assert.equal(latestSlot(midnight, slot(16, 23, 59)), slot(16, 23));
+  assert.equal(latestSlot(midnight, slot(17, 0)), slot(17, 0));
+});
+
 test('расписание догоняет только последнее событие и перепроверяет через 10 минут', () => {
   const now = new Date(2026, 10, 19, 12).valueOf();
   const start = new Date(2026, 10, 19, 9).valueOf();
@@ -829,6 +867,75 @@ test('проверка зависимых запросов находит обя
   assert.deepEqual(store.job(jobId).value, original);
   const run = store.run(service.createRun(user, { kind: 'job', jobId }));
   assert.equal(run.snapshot.sources[1].values.region, 'all');
+});
+
+test('выгрузка по часам сохраняет отдельные файлы и объединяет пропущенные запуски', async t => {
+  const at = (hour, minute = 15) => new Date(2026, 10, 16, hour, minute).valueOf();
+  t.mock.timers.enable({ apis: ['Date'], now: at(7) });
+  const fx = await fixture(t, () => ({ body: '{"orders":[],"next":0}' }));
+  const { service, store, user } = fx;
+  const exportDirectory = path.join(store.root, 'Цены');
+  await fs.mkdir(exportDirectory);
+  const schedule = { days: [1, 3], time: '08:15', intervalHours: 3, endTime: '20:15' };
+  const spec = { name: 'Цены', format: 'xlsx', entries: [{ templateId: 'wb-orders' }], exportDirectory, schedule };
+  const id = service.saveJob(user, spec);
+  const runs = [];
+  async function tick(now) {
+    t.mock.timers.setTime(now);
+    await service.startScheduled(now, runId => runs.push(runId));
+  }
+  await tick(at(8, 14));
+  assert.equal(runs.length, 0);
+  await tick(at(8));
+  await fx.run(runs[0]);
+  await tick(at(8, 16));
+  assert.equal(runs.length, 1);
+  await tick(at(11));
+  assert.equal(runs.length, 2);
+  await tick(at(14));
+  assert.equal(store.job(id).pending_at, at(14, 25));
+  service.saveJob(user, { ...spec, id, folder: 'История' });
+  assert.equal(store.job(id).pending_slot, at(14));
+  await fx.run(runs[1]);
+  await tick(at(14, 24));
+  assert.equal(runs.length, 2);
+  await tick(at(14, 25));
+  await fx.run(runs[2]);
+  await tick(at(21));
+  await fx.run(runs[3]);
+  await tick(at(22));
+  assert.deepEqual(runs.map(runId => store.run(runId).snapshot.scheduledFor), [at(8), at(11), at(14), at(20)]);
+  const files = await fs.readdir(exportDirectory);
+  assert.equal(files.length, 8);
+  for (const runId of runs) {
+    const { progress } = store.run(runId);
+    assert.ok(files.includes(path.basename(savedFile(exportDirectory, progress.exportFiles, '.xlsx'))));
+    const meta = JSON.parse(await fs.readFile(savedFile(exportDirectory, progress.exportFiles, '.json'), 'utf8'));
+    assert.equal(meta.id, runId);
+  }
+  service.saveJob(user, { ...spec, id, schedule: { ...schedule, intervalHours: 1, endTime: '23:15' } });
+  await tick(at(22, 16));
+  assert.equal(runs.length, 4);
+  await tick(at(23));
+  assert.equal(runs.length, 5);
+});
+
+test('пакет переносит интервал повторов, сохраняя расписание выключенным до подтверждения', async t => {
+  const source = await fixture(t);
+  const target = await fixture(t);
+  const schedule = { days: [0, 1, 3], time: '00:30', intervalHours: 4, endTime: '21:00' };
+  const jobId = source.service.saveJob(source.user, { name: 'Цены', format: 'csv', schedule,
+    entries: [{ templateId: 'wb-orders' }] });
+  const content = source.service.pack(source.user, { jobId });
+  assert.deepEqual(target.service.previewImport(target.user, content, {}).jobs[0].schedule, schedule);
+  target.service.import(target.user, content, { publish: true });
+  const [job] = target.store.jobs();
+  assert.equal(job.value.schedule, null);
+  assert.deepEqual(job.value.importedSchedule, schedule);
+  assert.deepEqual(parseJson(target.service.pack(target.user, { jobId: job.id })).jobs[0].schedule, schedule);
+  target.service.saveJob(target.user, { ...job.value, schedule: job.value.importedSchedule });
+  assert.deepEqual(target.store.job(job.id).value.schedule, schedule);
+  assert.equal(target.store.job(job.id).value.importedSchedule, undefined);
 });
 
 test('расписание сдвигает относительный период каждый день и сохраняет фиксированные даты', async t => {

@@ -352,7 +352,55 @@ function createFolder(kind, scope) {
 
 function scheduleLabel(value) {
   if (!value) return 'Вручную';
-  return `${week.filter(([day]) => value.days.includes(day)).map(([, label]) => label).join(', ')} · ${value.time}`;
+  const days = value.days.length === 7 ? 'Ежедневно' : week.filter(([day]) => value.days.includes(day)).map(([, label]) => label).join(', ');
+  if (!value.intervalHours) return `${days} · ${value.time}`;
+  const interval = value.intervalHours === 1 ? 'каждый час' : `раз в ${value.intervalHours} ч`;
+  return `${days} · ${value.time}–${value.endTime ?? '23:59'} · ${interval}`;
+}
+
+function scheduleEditor(job) {
+  const preset = job?.schedule ?? job?.importedSchedule;
+  const enabled = checkbox('Запуск по расписанию', Boolean(job?.schedule));
+  const days = week.map(([day, label]) => [day, checkbox(label, preset?.days.includes(day) ?? false)]);
+  const frequency = select([['once', 'Один раз в день'], ['repeat', 'Каждые N часов']], preset?.intervalHours ? 'repeat' : 'once');
+  const start = input(preset?.time ?? '09:00', { type: 'time', required: true });
+  const interval = input(preset?.intervalHours ?? 3, { type: 'number', min: 1, max: 23, step: 1, required: true });
+  const end = input(preset?.endTime ?? '23:59', { type: 'time', required: true });
+  const startLabel = h('span');
+  const repeatFields = fields(field('Интервал в часах', interval), field('Повторять до', end, 'Включительно, в пределах того же дня.'));
+  const preview = h('div', { role: 'status' });
+  const settings = stack(h('div', { class: 'days' }, days.map(([, item]) => item.label)),
+    fields(field('Частота', frequency), field(startLabel, start)), repeatFields, preview);
+
+  function value() {
+    if (!enabled.control.checked) return null;
+    return {
+      days: days.filter(([, item]) => item.control.checked).map(([day]) => day),
+      time: start.value,
+      ...(frequency.value === 'repeat' ? { intervalHours: interval.valueAsNumber, endTime: end.value } : {}),
+    };
+  }
+
+  function update() {
+    const repeat = enabled.control.checked && frequency.value === 'repeat';
+    settings.hidden = !enabled.control.checked;
+    start.disabled = settings.hidden;
+    repeatFields.hidden = preview.hidden = !repeat;
+    interval.disabled = end.disabled = !repeat;
+    startLabel.textContent = repeat ? 'Первый запуск по времени компьютера' : 'Время компьютера';
+    if (!repeat) return;
+    const { times, error } = scheduleTimes(value());
+    end.setCustomValidity(error ?? '');
+    preview.className = error ? 'notice error' : 'notice schedule-preview';
+    preview.replaceChildren(...(error ? [error] : [
+      h('strong', {}, `Запусков за день — ${times.length}`), h('div', { class: 'mono' }, times.join(' · ')),
+    ]));
+  }
+  enabled.control.addEventListener('change', update);
+  frequency.addEventListener('change', update);
+  for (const control of [start, interval, end]) control.addEventListener('input', update);
+  update();
+  return { node: [enabled.label, settings], value };
 }
 
 function jobPage(workspace) {
@@ -672,13 +720,7 @@ function jobEditor(job) {
     workbookModes.push([job.workbookProcessingId, 'Сохранённая обработка недоступна', true]);
   }
   const workbook = select(workbookModes, job?.workbookProcessingId ?? (job?.campaignReport ? 'legacyCampaign' : ''));
-  const enabled = checkbox('Запуск по расписанию', Boolean(job?.schedule));
-  const schedulePreset = job?.schedule ?? job?.importedSchedule;
-  const days = week.map(([day, label]) => [day, checkbox(label, schedulePreset?.days.includes(day) ?? false)]);
-  const scheduledTime = input(schedulePreset?.time ?? '09:00', { type: 'time' });
-  const schedule = stack(h('div', { class: 'days' }, days.map(([, item]) => item.label)), field('Время компьютера', scheduledTime));
-  schedule.hidden = !enabled.control.checked;
-  enabled.control.addEventListener('change', () => { schedule.hidden = !enabled.control.checked; });
+  const schedule = scheduleEditor(job);
   const sourceList = stack();
   const sources = [];
   function add(entry, index) {
@@ -724,13 +766,13 @@ function jobEditor(job) {
     field('Папка сохранения', exportDirectory, 'При пустом поле используется папка exports приложения.', chooseDirectory),
     field('Обработка всей выгрузки', workbook, 'Добавьте шаблоны, которые используют выбранная обработка и её источники.'),
     job?.importedSchedule && h('p', { class: 'caption' }, `Импортированное расписание ${scheduleLabel(job.importedSchedule)}.`),
-    enabled.label, schedule, h('h3', {}, 'Источники'), sourceList,
+    schedule.node, h('h3', {}, 'Источники'), sourceList,
     cluster(btn('Добавить источник', () => add(), 'compact')),
   ], 'Сохранить', async () => {
     await call('job', { id: job?.id, name: name.value, folder: folder.value, format: format.value, exportDirectory: exportDirectory.value,
       ...(workbook.value === 'legacyCampaign' ? { campaignReport: true } : { workbookProcessingId: workbook.value || undefined }),
       entries: sources.map(item => item.value()),
-      schedule: enabled.control.checked ? { days: days.filter(([, item]) => item.control.checked).map(([day]) => day), time: scheduledTime.value } : null,
+      schedule: schedule.value(),
     });
     await done('Выгрузка сохранена.');
   });

@@ -1,4 +1,5 @@
 const { demand } = require('./model.cjs');
+const { scheduleTimes } = require('../schedule-times.js');
 
 const DEFER_MS = 10 * 60_000;
 
@@ -6,18 +7,27 @@ function validateSchedule(value) {
   if (value === null || value === undefined) return null;
   demand(value && Array.isArray(value.days) && value.days.length > 0 &&
     value.days.every(day => Number.isInteger(day) && day >= 0 && day <= 6), 'Выберите дни недели для расписания.');
-  demand(typeof value.time === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value.time), 'Укажите время расписания.');
-  return { days: [...new Set(value.days)].sort(), time: value.time };
+  const { error } = scheduleTimes(value);
+  demand(!error, error);
+  return { days: [...new Set(value.days)].sort(), time: value.time,
+    ...(value.intervalHours !== undefined ? { intervalHours: value.intervalHours } : {}),
+    ...(value.endTime !== undefined ? { endTime: value.endTime } : {}) };
 }
 
 function latestSlot(schedule, now) {
-  const [hour, minute] = schedule.time.split(':').map(Number);
+  const { times } = scheduleTimes(schedule);
+  if (!times) return null;
   const local = new Date(now);
   for (let previous = 0; previous <= 7; previous++) {
     const day = new Date(local.getFullYear(), local.getMonth(), local.getDate() - previous, 12);
     if (!schedule.days.includes(day.getDay())) continue;
-    const candidate = new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour, minute).valueOf();
-    if (candidate <= now) return candidate;
+    for (let i = times.length - 1; i >= 0; i--) {
+      const [hour, minute] = times[i].split(':').map(Number);
+      const candidate = new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour, minute);
+      // Не сдвигаем повторы на невыбранное время при переводе часов вперёд.
+      if (schedule.intervalHours && (candidate.getHours() !== hour || candidate.getMinutes() !== minute)) continue;
+      if (candidate.valueOf() <= now) return candidate.valueOf();
+    }
   }
   return null;
 }
