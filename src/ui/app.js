@@ -370,7 +370,8 @@ function jobPage(workspace) {
       h('td', {}, scheduleLabel(job.value.schedule), job.pending_at && h('div', { class: 'caption' }, `Проверка ${time(job.pending_at)}`),
         job.value.importedSchedule && h('small', { class: 'caption' }, `Импортировано · ${scheduleLabel(job.value.importedSchedule)}`)),
       h('td', {}, last ? runStatus(last) : !job.setup?.length && h('span', { class: 'caption' }, 'Ожидает запуска'),
-        job.setup?.length > 0 && h('details', { class: 'fold' }, h('summary', {}, 'Требует настройки'),
+        job.setup?.length > 0 && h('details', { class: 'fold' }, h('summary', {},
+          job.needsParameters ? 'Требуется обновление параметров' : 'Требует настройки'),
           h('ul', {}, job.setup.map(issue => h('li', {}, issue))))),
       h('td', {}, cluster(
         btn('Запустить', () => start({ kind: 'job', jobId: job.id }), 'primary compact', job.active || workspace.quitting || Boolean(job.setup?.length)),
@@ -680,7 +681,7 @@ function jobEditor(job) {
   enabled.control.addEventListener('change', () => { schedule.hidden = !enabled.control.checked; });
   const sourceList = stack();
   const sources = [];
-  function add(entry) {
+  function add(entry, index) {
     const initial = options.find(option => option.id === entry?.templateId);
     const settings = stack();
     const item = {};
@@ -705,15 +706,20 @@ function jobEditor(job) {
       const processing = select(modes, previous?.processingId ?? '');
       settings.replaceChildren(template.sandbox ? field('Среда API', env) : '',
         modes.length > 1 ? field('Обработка', processing) : '', params.node);
-      item.value = () => ({ templateId: template.id, environment: env.value, values: params.value(),
+      if (previous && !template.draft) {
+        settings.append(parameterSyncControls(template, params, job.previousParameters, index));
+      }
+      item.value = () => ({ templateId: template.id, templateVersion: template.version, environment: env.value, values: params.value(),
         processingId: processing.value || undefined });
     }
     bind(initial, entry);
     sources.push(item);
     sourceList.append(card);
   }
-  for (const entry of job?.entries ?? [null]) add(entry);
+  (job?.entries ?? [null]).forEach(add);
+  const saved = state.workspace.jobs.find(item => item.id === job?.id);
   formModal(job ? 'Настройка выгрузки' : 'Новая выгрузка', [
+    saved?.needsParameters && h('div', { class: 'notice' }, saved.setup.map(issue => h('div', {}, issue))),
     fields(field('Название', name), field('Папка', folder), field('Формат файлов', format)),
     field('Папка сохранения', exportDirectory, 'При пустом поле используется папка exports приложения.', chooseDirectory),
     field('Обработка всей выгрузки', workbook, 'Добавьте шаблоны, которые используют выбранная обработка и её источники.'),
@@ -1049,8 +1055,7 @@ function templateEditor(connection, record) {
       field('Дополнительные ограничения (JSON)', rules), field('Размеры и тайм-аут (JSON)', advanced)),
     cluster(btn('Сохранить и опубликовать версию', async () => {
       const templateId = await save();
-      const version = await call('publish', { templateId });
-      await done(`Версия ${version} опубликована.`);
+      await checkPublication(templateId);
     }), btn('Сохранить и протестировать', async () => {
       const id = await save();
       await refresh(true);

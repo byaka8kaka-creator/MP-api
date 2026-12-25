@@ -445,9 +445,19 @@ function resolveDates(value, spec, runDay) {
   return value;
 }
 
+function unknownParameters(template, supplied) {
+  const allowed = new Set(template.parameters.map(param => param.name));
+  return Object.keys(supplied).filter(name => !allowed.has(name));
+}
+
 function inputValues(template, supplied, allowUnresolved = false, runDay = null) {
   demand(object(supplied), 'Значения параметров должны быть объектом.');
-  demand(Object.keys(supplied).every(name => template.parameters.some(param => param.name === name)), 'Передан неизвестный параметр.');
+  const unknown = unknownParameters(template, supplied);
+  if (unknown.length) {
+    const names = template.parameters.map(param => param.name);
+    const allowed = names.length ? `Допустимые параметры — ${names.join(', ')}.` : 'У шаблона нет входных параметров.';
+    throw new InputError(`Шаблон «${template.name}». ${unknown.length === 1 ? 'Неизвестный параметр' : 'Неизвестные параметры'} «${unknown.join('», «')}». ${allowed}`);
+  }
   const result = {};
   for (const spec of template.parameters) {
     if (spec.reference?.mode === 'all' && allowUnresolved) continue;
@@ -667,4 +677,4 @@ function historyWarning(template, values, now = new Date()) {
 }
 
 module.exports = { batches, clone, columns, dateMs, demand, folder, historyWarning, id, initialPosition, inputValues, methods,
-  nextPosition, parameterText, positive, profileFor, requestFor, responseRows, text, validateConnection, validateGraph, validateTemplate };
+  nextPosition, parameterText, positive, profileFor, requestFor, responseRows, text, unknownParameters, validateConnection, validateGraph, validateTemplate };

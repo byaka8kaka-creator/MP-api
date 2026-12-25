@@ -54,6 +54,7 @@ async function importPackage() {
 
   let reviewRequest = 0;
   function showReview(review) {
+    options.publicationRevision = review.publication?.revision ?? null;
     const issues = h('div', { class: 'notice error', hidden: !review.issues.length }, review.issues.join(' '));
     const content = stack();
     const groups = [['template', 'Шаблоны запросов', review.templates],
@@ -95,6 +96,7 @@ async function importPackage() {
         ' → ', item.action === 'use' ? `Использовать ${item.targetName}` : `Создать ${item.targetName}`))),
       ...groups.filter(([, , items]) => items.length).map(([kind, label, items]) => h('details', { class: 'fold', open: true },
         h('summary', {}, `${label} · ${number.format(items.length)}`), stack(items.map(item => recordRow(kind, item))))),
+      ...(review.publication ? [publicationReview(review.publication)] : []),
       issues,
       cluster(btn('Назад', showSetup, 'compact')),
     );

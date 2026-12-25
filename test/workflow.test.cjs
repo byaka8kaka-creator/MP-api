@@ -649,6 +649,188 @@ test('расписание догоняет только последнее со
   assert.equal(due.scheduledFor, start);
 });
 
+function dailyTemplate(from, to) {
+  return { name: 'Воронка по дням', connectionId: 'wildberries', endpointId: 'marketplace',
+    method: 'POST', path: FUNNEL_PATH, available: true, parameters: [
+      { name: from, key: 'selectedPeriod.start', type: 'date', where: 'body', required: true },
+      { name: to, key: 'selectedPeriod.end', type: 'date', where: 'body', required: true },
+      { name: 'sku', type: 'integer', where: 'body' },
+    ], period: { from, to, daysPerRequest: 1 }, response: { rows: 'data.products' } };
+}
+
+test('публикация переносит даты всех источников, сохраняя расписание, обработки и снимок запуска', async t => {
+  const fx = await fixture(t, () => ({ body: '{"data":{"products":[{"id":42}]}}' }));
+  const { service, store, user } = fx;
+  const viewer = store.createUser('viewer', 'Viewer!23456', 'user');
+  const templateId = service.saveDraft(user, stringify(dailyTemplate('beginDate', 'endDate')));
+  const first = service.previewPublish(user, templateId);
+  assert.deepEqual(first.templates, []);
+  service.publish(user, templateId, first.revision);
+  const processingId = service.saveProcessing(user, { name: 'По дате', scope: 'workbook', steps: [],
+    sources: [{ alias: 'daily', templateId, requestFields: [{ name: 'day', path: 'beginDate' }] }],
+    sheets: [{ name: 'Дни', input: 'daily', columns: [{ name: 'Дата', path: 'request.day' }] }] });
+  const fixed = '{"beginDate":"2026-05-01","endDate":"2026-05-02","sku":9223372036854775807}';
+  const relative = '{"beginDate":{"daysFromRun":-2},"endDate":{"daysFromRun":-1}}';
+  const jobId = service.saveJob(user, { name: 'Два периода', format: 'xlsx',
+    entries: [{ templateId, values: fixed }, { templateId, values: relative }] });
+  const scheduled = service.saveJob(viewer, { name: 'Ежедневно', format: 'xlsx', entries: [{ templateId, values: relative }],
+    workbookProcessingId: processingId, schedule: { days: [0, 1, 2, 3, 4, 5, 6], time: '09:00' } });
+  const deleted = service.saveJob(user, { name: 'Удалена', format: 'csv', entries: [{ templateId, values: fixed }] });
+  service.deleteJob(user, deleted);
+  const now = new Date(2026, 4, 12, 9).valueOf();
+  store.scheduleJob(scheduled, now - 1000, null, null);
+  const runId = service.createRun(user, { kind: 'job', jobId }, now);
+  const snapshot = store.run(runId).snapshot;
+  service.saveDraft(user, stringify({ id: templateId, ...dailyTemplate('dateFrom', 'dateTo') }));
+  assert.throws(() => service.previewPublish(viewer, templateId), /настройщик/);
+  const review = service.previewPublish(user, templateId);
+  assert.equal(review.templates[0].version, 1);
+  assert.ok(review.templates[0].changes.includes('beginDate → dateFrom'));
+  assert.deepEqual(review.jobs.map(job => [job.scheduled, job.moves.length, job.issues]), [[false, 2, []], [true, 1, []]]);
+  assert.match(review.processings[0].notes[0], /beginDate → dateFrom/);
+  assert.doesNotMatch(stringify(review), /2026-05-01|9223372036854775807|daysFromRun/);
+  assert.equal(store.job(jobId).value.entries[0].values, fixed);
+  assert.equal(store.processing(processingId).sources[0].requestFields[0].path, 'beginDate');
+  assert.equal(store.template(templateId).version, 1);
+  const failure = t.mock.method(store, 'putProcessing', () => { throw new Error('Ошибка записи обработки'); });
+  assert.throws(() => service.publish(user, templateId, review.revision), /Ошибка записи обработки/);
+  failure.mock.restore();
+  assert.equal(store.template(templateId).version, 1);
+  assert.equal(store.job(jobId).value.entries[0].values, fixed);
+  assert.equal(store.job(scheduled).value.entries[0].values, relative);
+  assert.equal(service.publish(user, templateId, review.revision), 2);
+  assert.throws(() => service.publish(user, templateId, review.revision), /Повторите проверку/);
+  const job = store.job(jobId).value;
+  assert.equal(job.entries[0].values, '{"sku":9223372036854775807,"dateFrom":"2026-05-01","dateTo":"2026-05-02"}');
+  assert.deepEqual(parseJson(job.entries[1].values), { dateFrom: { daysFromRun: -2 }, dateTo: { daysFromRun: -1 } });
+  assert.deepEqual(job.previousParameters.entries.map(entry => entry.values), [fixed, relative]);
+  assert.doesNotMatch(service.pack(user, { jobId }), /previousParameters|beginDate/);
+  assert.equal(store.job(deleted).value.entries[0].values, fixed);
+  assert.equal(store.job(scheduled).schedule_cursor, now - 1000);
+  assert.equal(store.job(scheduled).owner, viewer.id);
+  assert.equal(store.processing(processingId).sources[0].requestFields[0].path, 'dateFrom');
+  assert.deepEqual(store.run(runId).snapshot, snapshot);
+  const queued = [];
+  await service.startScheduled(now, id => queued.push(id));
+  assert.equal(queued.length, 1);
+  await fx.run(queued[0]);
+  const run = store.run(queued[0]);
+  assert.equal(run.state, 'completed', run.progress.exportError);
+  assert.equal(run.progress.exportError, undefined);
+  assert.deepEqual(fx.requests.map(req => JSON.parse(req.body).selectedPeriod), [
+    { start: '2026-05-10', end: '2026-05-10' }, { start: '2026-05-11', end: '2026-05-11' },
+  ]);
+});
+
+test('неоднозначные поля остаются до ручного решения, несовместимая выгрузка не отправляет запросов', async t => {
+  const { service, store, user } = await fixture(t);
+  const initial = dailyTemplate('from', 'to');
+  initial.parameters.push({ name: 'oldFilter', type: 'string', where: 'query' });
+  const templateId = service.saveDraft(user, stringify(initial));
+  service.publish(user, templateId);
+  const values = '{"from":"2026-05-01","to":"2026-05-02","oldFilter":"active"}';
+  const jobId = service.saveJob(user, { name: 'С фильтром', format: 'csv', entries: [{ templateId, values }],
+    schedule: { days: [0, 1, 2, 3, 4, 5, 6], time: '09:00' } });
+  const next = dailyTemplate('dateFrom', 'to');
+  next.parameters.push({ ...next.parameters[0], name: 'alternative', required: false },
+    { name: 'region', type: 'string', where: 'query', required: true });
+  service.saveDraft(user, stringify({ ...next, id: templateId }));
+  const stale = service.previewPublish(user, templateId);
+  const job = store.job(jobId).value;
+  service.saveJob(user, { ...job, name: 'Новые настройки' });
+  assert.throws(() => service.publish(user, templateId, stale.revision), /Повторите проверку/);
+  assert.equal(store.template(templateId).version, 1);
+  const review = service.previewPublish(user, templateId);
+  assert.deepEqual(review.jobs[0].moves, []);
+  assert.match(review.jobs[0].issues[0], /Воронка по дням.*from.*oldFilter.*dateFrom/);
+  assert.ok(review.templates[0].changes.some(text => text.includes('обязательный параметр «region»')));
+  service.publish(user, templateId, review.revision);
+  assert.equal(store.job(jobId).value.entries[0].values, values);
+  assert.equal(service.workspace(user).jobs[0].needsParameters, true);
+  assert.throws(() => service.createRun(user, { kind: 'job', jobId }), /oldFilter/);
+  const now = new Date(2026, 4, 12, 9).valueOf();
+  store.scheduleJob(jobId, now - 1000, null, null);
+  const queued = [];
+  await service.startScheduled(now, id => queued.push(id));
+  assert.deepEqual(queued, []);
+  assert.match(store.runs()[0].progress.error, /oldFilter/);
+  const suggestion = service.syncParameters(user, { templateId, version: 2, values });
+  assert.deepEqual(suggestion.unknown, ['from', 'oldFilter']);
+  assert.deepEqual(suggestion.moves, []);
+  const corrected = { dateFrom: '2026-05-01', to: '2026-05-02' };
+  assert.match(service.syncParameters(user, { templateId, version: 2, values: stringify(corrected) }).issue, /region/);
+  const entry = { templateId, values: stringify({ ...corrected, region: 'Moscow' }) };
+  assert.throws(() => service.saveJob(user, { ...job, entries: [{ ...entry, templateVersion: 1 }] }), /Версия шаблона/);
+  service.saveJob(user, { ...job, entries: [{ ...entry, templateVersion: 2 }] });
+  assert.deepEqual(service.workspace(user).jobs[0].setup, []);
+  assert.equal(store.job(jobId).value.previousParameters.entries[0].values, values);
+});
+
+test('синхронизация по истории версий и обновление пакетом не перезаписывают занятые поля', async t => {
+  const { service, store, user } = await fixture(t);
+  const templateId = service.saveDraft(user, stringify(dailyTemplate('from', 'to')));
+  service.publish(user, templateId);
+  const values = '{"from":{"daysFromRun":-7},"to":{"daysFromRun":-1},"sku":9223372036854775807}';
+  const jobId = service.saveJob(user, { name: 'Старая выгрузка', format: 'csv', entries: [{ templateId, values }] });
+  // Simulate older installations, where publishing did not migrate the saved job.
+  service.saveDraft(user, stringify({ id: templateId, ...dailyTemplate('start', 'end') }));
+  store.publish(templateId);
+  service.saveDraft(user, stringify({ id: templateId, ...dailyTemplate('begin', 'finish') }));
+  store.publish(templateId);
+  const job = store.job(jobId).value;
+  const raw = job.entries[0].values;
+  const sync = service.syncParameters(user, { templateId, version: 3, values: raw });
+  assert.deepEqual(sync.moves, ['from → begin', 'to → finish']);
+  assert.deepEqual(sync.unknown, []);
+  assert.match(sync.json, /9223372036854775807/);
+  assert.equal(store.job(jobId).value.entries[0].values, raw);
+  const conflict = service.syncParameters(user, { templateId, version: 3,
+    values: stringify({ ...parseJson(raw), begin: '2026-01-01' }) });
+  assert.deepEqual(conflict.unknown, ['from']);
+  assert.equal(parseJson(conflict.json).begin, '2026-01-01');
+  assert.deepEqual(parseJson(conflict.json).from, { daysFromRun: -7 });
+  service.saveJob(user, { ...job, entries: [{ templateId, values: sync.json }] });
+  const pack = parseJson(service.pack(user, { templateId }));
+  Object.assign(pack.templates[0], dailyTemplate('dateFrom', 'dateTo'));
+  const options = { publish: true, records: { template: { [templateId]: { action: 'update', targetId: templateId } } } };
+  const content = stringify(pack);
+  const preview = service.previewImport(user, content, options);
+  assert.match(preview.publication.jobs[0].moves[0], /begin → dateFrom/);
+  assert.throws(() => service.import(user, content, { ...options, publicationRevision: null }), /Повторите проверку/);
+  assert.equal(store.template(templateId).version, 3);
+  service.import(user, content, { ...options, publicationRevision: preview.publication.revision });
+  assert.equal(store.template(templateId).version, 4);
+  assert.match(store.job(jobId).value.entries[0].values, /"dateFrom":\{"daysFromRun":-7\}/);
+  assert.equal(service.workspace(user).jobs[0].needsParameters, false);
+});
+
+test('проверка зависимых запросов находит обязательное поле и учитывает значение по умолчанию', async t => {
+  const { service, store, user } = await fixture(t);
+  const common = { method: 'GET', connectionId: 'wildberries', endpointId: 'marketplace', response: { rows: 'rows' } };
+  const listId = service.saveDraft(user, stringify({ ...common, name: 'Кампании', path: '/list' }));
+  service.publish(user, listId);
+  const templateId = service.saveDraft(user, stringify({ ...common, name: 'Статистика', path: '/stats', parameters: [
+    { name: 'ids', where: 'query', type: 'array', items: { type: 'integer' }, encoding: 'csv',
+      reference: { mode: 'all', refresh: 'run', templateId: listId, path: 'id' } },
+  ] }));
+  service.publish(user, templateId);
+  const jobId = service.saveJob(user, { name: 'Реклама', format: 'csv', entries: [{ templateId }] });
+  const original = store.job(jobId).value;
+  const region = { name: 'region', required: true, type: 'string', where: 'query' };
+  service.saveDraft(user, stringify({ ...store.template(listId).draft, parameters: [region] }));
+  const review = service.previewPublish(user, listId);
+  assert.match(review.jobs[0].issues[0], /Зависимый запрос «Кампании».*region/);
+  assert.throws(() => service.publish(user, listId), /Повторите проверку/);
+  service.saveDraft(user, stringify({ ...store.template(listId).draft, parameters: [{ ...region, default: 'all' }] }));
+  assert.throws(() => service.publish(user, listId, review.revision), /Повторите проверку/);
+  const fixed = service.previewPublish(user, listId);
+  assert.deepEqual(fixed.jobs[0].issues, []);
+  service.publish(user, listId, fixed.revision);
+  assert.deepEqual(store.job(jobId).value, original);
+  const run = store.run(service.createRun(user, { kind: 'job', jobId }));
+  assert.equal(run.snapshot.sources[1].values.region, 'all');
+});
+
 test('расписание сдвигает относительный период каждый день и сохраняет фиксированные даты', async t => {
   const fx = await fixture(t, () => ({ body: '{"orders":[],"next":0}' }));
   const firstDay = new Date(2026, 4, 12, 9);

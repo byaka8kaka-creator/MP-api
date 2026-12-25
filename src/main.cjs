@@ -233,8 +233,12 @@ async function actions(action, value) {
       return service.credentialSettings(user, value, value.save);
     case 'draft':
       return service.saveDraft(user, value.json);
+    case 'previewPublish':
+      return service.previewPublish(user, value.templateId);
     case 'publish':
-      return service.publish(user, value.templateId);
+      return service.publish(user, value.templateId, value.revision ?? null);
+    case 'syncParameters':
+      return service.syncParameters(user, value);
     case 'templateUsage':
       return service.templateUsage(user, value.templateId);
     case 'archiveTemplate':
@@ -366,7 +370,8 @@ async function actions(action, value) {
       const current = openedPackage;
       demand(current && current.id === value.id && current.userId === user.id, 'Откройте пакет настроек заново.');
       if (action === 'previewImport') return service.previewImport(user, current.raw, value.options);
-      const result = service.import(user, current.raw, value.options);
+      const options = { ...value.options, publicationRevision: value.options?.publicationRevision ?? null };
+      const result = service.import(user, current.raw, options);
       openedPackage = null;
       return result;
     }

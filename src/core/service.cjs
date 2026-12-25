@@ -12,9 +12,15 @@ const { processingDependencies, processingSheets, processingTemplates, workbookP
 const { exportConfig, jobValues, readConfig } = require('./config-package.cjs');
 const { applyImport, importOverview, planImport } = require('./config-import.cjs');
 const { deleteEmptyConnection, inspectConnectionTransfer, transferConnection } = require('./connection-transfer.cjs');
+const { applyParameterUpdates, backupParameters, parameterIssues, planPublication, suggestParameters } = require('./parameter-sync.cjs');
 
 function canConfigure(user) {
   return user.role === 'admin' || user.role === 'configurator';
+}
+
+function matchesPublication(review, revision) {
+  if (revision !== undefined) return revision === (review.revision ?? null);
+  return !review.processings.length && !review.jobs.some(job => job.moves.length || job.issues.length);
 }
 
 function folderScope(store, user, value) {
@@ -115,14 +121,19 @@ class Service {
     const all = store.templates();
     const connections = store.connections();
     const visible = all.filter(record => record.published && (editor || record.published.available));
+    const published = new Map(visible.map(record => [record.id, record.published]));
     const visibleIds = new Set(visible.map(record => record.id));
     const processings = new Map(store.processings().map(item => [item.id, item]));
     return {
       user,
-      jobs: store.jobs(user.role === 'admin' ? null : user.id).map(item => ({
-        ...item, active: store.activeJob(item.id),
-        ...(item.value.imported ? { setup: this.jobIssues(store.user(item.owner), item.value) } : {}),
-      })),
+      jobs: store.jobs(user.role === 'admin' ? null : user.id).map(item => {
+        for (const entry of item.value.entries) {
+          if (typeof entry.values !== 'string') entry.values = stringify(entry.values ?? {});
+        }
+        const issues = parameterIssues(item.value, published);
+        const setup = item.value.imported ? this.jobIssues(store.user(item.owner), item.value) : issues;
+        return { ...item, active: store.activeJob(item.id), setup, needsParameters: issues.length > 0 };
+      }),
       runs: store.runs(user.role === 'admin' ? null : user.id),
       folders: store.folders().filter(row => row.kind === 'job' ? row.scope === user.id : editor),
       folderStates: store.setting(folderSettingsKey(user)) ?? {},
@@ -402,16 +413,35 @@ class Service {
     return template.id;
   }
 
-  publish(user, templateId) {
+  publication(user, templateId) {
     demand(canConfigure(user), 'Версии публикует настройщик.');
     const record = this.store.template(id(templateId));
     demand(record, 'Черновик отсутствует.');
     demand(!record.archived_at, 'Восстановите шаблон для публикации.');
     const draft = validateTemplate(record.draft, this.store.connection(record.draft.connectionId));
-    const published = new Map(this.store.templates().filter(item => item.published).map(item => [item.id, item.published]));
-    published.set(draft.id, draft);
-    validateGraph(draft, published);
-    return this.store.transaction(() => this.store.publish(draft.id));
+    return planPublication(this.store, [draft]);
+  }
+
+  previewPublish(user, templateId) {
+    return this.publication(user, templateId).review;
+  }
+
+  publish(user, templateId, revision) {
+    return this.store.transaction(() => {
+      const { review, updates } = this.publication(user, templateId);
+      demand(matchesPublication(review, revision),
+        'Шаблон или связанные настройки изменились. Повторите проверку публикации.');
+      const version = this.store.publish(templateId);
+      applyParameterUpdates(this.store, updates);
+      return version;
+    });
+  }
+
+  syncParameters(user, { templateId, version, values }) {
+    const record = this.store.template(id(templateId));
+    demand(record?.published && (canConfigure(user) || record.published.available), 'Шаблон недоступен.');
+    demand(record.version === version, 'Версия шаблона изменилась. Откройте выгрузку заново.');
+    return suggestParameters(record.published, this.store.versions(templateId), values);
   }
 
   templateUsage(user, templateId) {
@@ -464,7 +494,15 @@ class Service {
 
   previewImport(user, raw, options) {
     demand(canConfigure(user), 'Пакеты настроек импортирует настройщик.');
-    return planImport(this.store, user, readConfig(raw), options, true).preview;
+    const { changes, preview } = planImport(this.store, user, readConfig(raw), options, true);
+    const { review } = this.importPublication(changes);
+    if (review.templates.length) preview.publication = review;
+    return preview;
+  }
+
+  importPublication(changes) {
+    const definitions = changes.templates.filter(item => item.publish).map(item => item.value);
+    return planPublication(this.store, definitions, changes);
   }
 
   import(user, raw, options) {
@@ -472,7 +510,11 @@ class Service {
     const pack = readConfig(raw);
     const plan = this.store.transaction(() => {
       const prepared = planImport(this.store, user, pack, options);
+      const { review, updates } = this.importPublication(prepared.changes);
+      demand(matchesPublication(review, options?.publicationRevision),
+        'Связанные настройки изменились. Повторите проверку импорта.');
       applyImport(this.store, prepared);
+      applyParameterUpdates(this.store, updates);
       return prepared;
     });
     return { connections: pack.connections.size, templates: pack.templates.size, processings: pack.processings.size, jobs: pack.jobs.size,
@@ -603,6 +645,8 @@ class Service {
     const entries = value.entries.map(item => {
       const entry = { templateId: id(item.templateId), environment: item.environment ?? 'production', values: item.values ?? '{}' };
       const record = this.store.template(entry.templateId);
+      demand(item.templateVersion === undefined || item.templateVersion === record?.version,
+        'Версия шаблона изменилась. Откройте выгрузку заново.');
       if (record?.archived_at) {
         const count = previousEntries.get(entry.templateId) ?? 0;
         demand(count > 0, 'Восстановите шаблон для добавления нового источника.');
@@ -626,6 +670,11 @@ class Service {
       ...(exportDirectory ? { exportDirectory: path.resolve(exportDirectory) } : {}),
       ...(imported ? { imported: true, importedVersions: existing.value.importedVersions,
         ...(!schedule && existing.value.importedSchedule ? { importedSchedule: existing.value.importedSchedule } : {}) } : {}) };
+    if (existing?.value.previousParameters) job.previousParameters = existing.value.previousParameters;
+    if (existing && stringify(entries) !== stringify(existing.value.entries)) {
+      const published = new Map(this.store.templates().map(record => [record.id, record.published]));
+      if (parameterIssues(existing.value, published).length) job.previousParameters = backupParameters(existing.value);
+    }
     let createdProcessing;
     if (value.workbookProcessingId) {
       const key = id(value.workbookProcessingId);
