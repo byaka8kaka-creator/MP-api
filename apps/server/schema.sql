@@ -28,4 +28,17 @@ CREATE TABLE IF NOT EXISTS mp.funnel_versions (
 );
 CREATE OR REPLACE VIEW mp.funnel_current AS
   SELECT DISTINCT ON (day,nm_id) * FROM mp.funnel_versions ORDER BY day,nm_id,generated_at DESC;
+
+ALTER TABLE mp.users ADD COLUMN IF NOT EXISTS enabled boolean NOT NULL DEFAULT true;
+ALTER TABLE mp.access_log ADD COLUMN IF NOT EXISTS subject text;
+CREATE TABLE IF NOT EXISTS mp.network (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  host inet NOT NULL, port int NOT NULL CHECK (port BETWEEN 1 AND 65535),
+  allowed text[] NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mp.listener (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  host inet NOT NULL, port int NOT NULL, allowed text[] NOT NULL,
+  online boolean NOT NULL, seen timestamptz NOT NULL DEFAULT now()
+);
 COMMIT;

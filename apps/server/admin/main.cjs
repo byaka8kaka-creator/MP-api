@@ -1,0 +1,46 @@
+const {app,BrowserWindow,ipcMain,dialog} = require('electron');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const fs = require('node:fs');
+const { poolFor } = require('../server.cjs');
+const { administer } = require('../administration.cjs');
+
+function config(file) {
+  return JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
+}
+
+async function open() {
+  const folder = path.join(process.env.ProgramData || 'C:/ProgramData','MP-API-Server');
+  const adminFile = process.env.MP_ADMIN_CONFIG || path.join(folder,'admin.local.json');
+  const runtimeFile = path.join(path.dirname(adminFile),'server.json');
+  const admin = config(adminFile);
+  const runtime = config(runtimeFile);
+  if (admin.user===runtime.user || admin.database!==runtime.database || (admin.dbPort??5432)!==(runtime.dbPort??5432)) {
+    throw new Error('config');
+  }
+  const pool = poolFor(admin);
+  const url = pathToFileURL(path.join(__dirname,'index.html')).href;
+  const win = new BrowserWindow({ width:1200,height:835,minWidth:940,minHeight:640,backgroundColor:'#f3f6f5',
+    webPreferences:{ preload:path.join(__dirname,'preload.cjs'),sandbox:true,contextIsolation:true,nodeIntegration:false,devTools:false } });
+  win.removeMenu();
+  win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+  win.webContents.on('will-navigate',e=>e.preventDefault());
+  ipcMain.handle('admin',async (event,action,data)=>{
+    if (event.sender!==win.webContents || event.senderFrame!==win.webContents.mainFrame || event.senderFrame.url!==url) return {error:'Доступ закрыт.'};
+    try {
+      const result = await administer(pool,runtime,action,data);
+      return { result };
+    } catch (e) {
+      const known = ['Создайте роль','Проверьте','Адрес отсутствует','Укажите локальный','Разрешены только','Обновите список','Логин —','Пользователь не найден'];
+      if (known.some(prefix=>e.message.startsWith(prefix))) return {error:e.message};
+      if (e.code==='23505') return {error:'Такой логин уже есть.'};
+      return {error:'Проверьте PostgreSQL, права администратора и схему базы. Код '+(e.code ?? 'DB')};
+    }
+  });
+  win.on('closed',()=>{ pool.end(); app.quit(); });
+  await win.loadURL(url);
+}
+app.whenReady().then(open).catch(()=>{
+  dialog.showErrorBox('MP API Server','Проверьте доступ к admin.local.json и server.json. Нужны разные роли для одной локальной базы.');
+  app.quit();
+});

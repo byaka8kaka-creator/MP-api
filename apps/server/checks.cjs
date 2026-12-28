@@ -91,3 +91,52 @@ test('isolated PostgreSQL + TLS + desktop enrolment', { skip: !dbName }, async t
   assert.equal((await check()).status,'revoked');
   await assert.rejects(decide(pool,request.id,'approved'));
 });
+
+test('administration and changing the active listener without restarting', {skip:!dbName}, async t=>{
+  assert.match(dbName,/^mp_test_[a-z0-9_]+$/);
+  const pool = new Pool({database:dbName});
+  const { administer } = require('./administration.cjs');
+  const { listen } = require('./listener.cjs');
+  const freePort = async () => {
+    const s = require('node:net').createServer();
+    await new Promise(resolve=>s.listen(0,'127.0.0.1',resolve));
+    const port = s.address().port;
+    await new Promise(resolve=>s.close(resolve));
+    return port;
+  };
+  const cfg = {host:'127.0.0.1',port:await freePort(),cert:process.env.MP_TEST_CERT,key:process.env.MP_TEST_KEY};
+  const action = (name,data)=>administer(pool,cfg,name,data);
+  const listener=await listen(pool,cfg);
+  t.after(()=>listener.stop());
+  t.after(()=>pool.end());
+  const login='manager';
+  const password=require('node:crypto').randomBytes(18).toString('hex');
+  await action('create',{login,password});
+  const devices=new Map();
+  const connect=(pw=password)=>connectServer({setting:k=>devices.get(k),saveSetting:(k,v)=>devices.set(k,v)},
+    {encrypt:x=>x,decrypt:x=>x},{id:1},{address:'https://127.0.0.1:'+cfg.port,login,password:pw});
+  const {id}=await connect();
+  await action('approve',{id});
+  assert.equal((await connect()).status,'approved');
+  await action('disable',{login});
+  await assert.rejects(connect(),/логин/);
+  await action('enable',{login});
+  await action('reset',{login,password:password+'a'});
+  await assert.rejects(connect(),/логин/);
+  assert.equal((await connect(password+'a')).status,'approved');
+  await action('revoke',{id});
+  const view=await action('overview');
+  assert.equal(view.listener.online,true);
+  assert.equal(view.listener.port,cfg.port);
+  assert.equal(view.devices.find(d=>d.id===id).status,'revoked');
+  assert.doesNotMatch(JSON.stringify(view),/digest|verifier|password|salt/);
+  await assert.rejects(action('network',{host:'0.0.0.0',port:1234,allowed:[]}));
+  await assert.rejects(action('network',{host:'127.0.0.1',port:0,allowed:[]}));
+  const next=await freePort();
+  await action('network',{host:'127.0.0.1',port:next,allowed:[]});
+  await new Promise(resolve=>setTimeout(resolve,5400));
+  const result=await action('overview');
+  assert.equal(result.listener.port,next);
+  assert.equal(result.listener.online,true);
+  await assert.rejects(connect(),/сеть/);
+});

@@ -33,12 +33,15 @@ function accessPolicy(host, allowed = []) {
 const loginOK = login => typeof login === 'string' && /^[a-z0-9._-]{1,48}$/.test(login);
 const key = (password,salt) => derive(password,salt,32,{ N: 32768, r: 8, p: 3, maxmem: 64*1024*1024 });
 
-async function user(db, login, password) {
+async function user(db, login, password, reset = false) {
   if (!loginOK(login) || typeof password !== 'string' || password.length < 12 || password.length > 200) {
     throw new Error('Логин — латиница в нижнем регистре, цифры, точка, дефис или _. Пароль — 12–200 символов.');
   }
   const salt = randomBytes(16);
-  await db.query('INSERT INTO mp.users(login,salt,verifier) VALUES ($1,$2,$3)',[login,salt,await key(password,salt)]);
+  const sql = reset ? 'UPDATE mp.users SET salt=$2,verifier=$3 WHERE login=$1'
+    : 'INSERT INTO mp.users(login,salt,verifier) VALUES ($1,$2,$3)';
+  const result = await db.query(sql,[login,salt,await key(password,salt)]);
+  if (!result.rowCount) throw new Error('Пользователь не найден.');
 }
 
 async function deviceStatus(db, args, address) {
@@ -48,7 +51,7 @@ async function deviceStatus(db, args, address) {
       typeof name !== 'string' || !/^[\p{L}\p{N}._-]{1,128}$/u.test(name)) return null;
   const account = (await db.query('SELECT * FROM mp.users WHERE login=$1',[login])).rows[0];
   const check = await key(password, account?.salt ?? Buffer.alloc(16));
-  if (!account || !timingSafeEqual(account.verifier,check)) return null;
+  if (!account?.enabled || !timingSafeEqual(account.verifier,check)) return null;
   const hash = createHash('sha256').update(token).digest('hex');
   const { rows } = await db.query(`INSERT INTO mp.devices(id,login,name,address,digest) VALUES ($1,$2,$3,$4,$5)
     ON CONFLICT(digest) DO UPDATE SET last_seen=now(),address=excluded.address
@@ -61,13 +64,14 @@ async function audit(db,event,address=null,id=null) {
 }
 
 async function decide(pool, id, status) {
+  if (!['approved','revoked'].includes(status)) throw new Error('Недопустимый статус.');
   const db = await pool.connect();
   try {
     await db.query('BEGIN');
     const changed = await db.query(`UPDATE mp.devices SET status=$2,changed_at=now()
       WHERE id=$1 AND (status='pending' OR ($2='revoked' AND status='approved'))`, [id,status]);
     if (!changed.rowCount) throw new Error('Проверьте ID и статус устройства.');
-    await audit(db,status,null,id);
+    await audit(db,'device_' + status,null,id);
     await db.query('COMMIT');
   } catch (e) { await db.query('ROLLBACK'); throw e; }
   finally { db.release(); }
@@ -115,39 +119,48 @@ function createServer(pool,config) {
   return server;
 }
 
-async function main() {
-  const [action,arg,extra] = process.argv.slice(2);
-  if (!process.env.MP_SERVER_CONFIG) throw new Error('Укажите путь MP_SERVER_CONFIG.');
-  const cfg = JSON.parse(fs.readFileSync(process.env.MP_SERVER_CONFIG,'utf8').replace(/^\uFEFF/,''));
+function poolFor(cfg) {
   if (![cfg.database,cfg.user,cfg.password].every(s => typeof s === 'string' && s.length)) {
     throw new Error('В конфигурации укажите database, user и password для PostgreSQL.');
   }
   const pool = new Pool({ host:'127.0.0.1', port:cfg.dbPort ?? 5432, database:cfg.database,
     user:cfg.user,password:cfg.password, max:8,connectionTimeoutMillis:5000 });
   pool.on('error',e=>console.error('PostgreSQL',e.code));
+  return pool;
+}
+
+async function migrate(pool) {
+  const role = await pool.query("SELECT 1 FROM pg_roles WHERE rolname='mp_runtime'");
+  if (!role.rowCount) throw new Error('Создайте роль mp_runtime перед обновлением базы.');
+  for (const file of ['schema.sql','grant-runtime.sql']) {
+    const db = await pool.connect();
+    try { await db.query(fs.readFileSync(__dirname+'/'+file,'utf8')); }
+    catch (e) { await db.query('ROLLBACK'); throw e; }
+    finally { db.release(); }
+  }
+}
+
+async function main() {
+  const [action,arg,extra] = process.argv.slice(2);
+  if (!process.env.MP_SERVER_CONFIG) throw new Error('Укажите путь MP_SERVER_CONFIG.');
+  const cfg = JSON.parse(fs.readFileSync(process.env.MP_SERVER_CONFIG,'utf8').replace(/^\uFEFF/,''));
+  const pool = poolFor(cfg);
   try {
-    if (action === 'migrate') {
-      await pool.query(fs.readFileSync(__dirname+'/schema.sql','utf8'));
-      await pool.query(fs.readFileSync(__dirname+'/grant-runtime.sql','utf8'));
-    }
+    if (action === 'migrate') await migrate(pool);
     else if (action === 'user') await user(pool,arg,process.env.MP_NEW_PASSWORD);
     else if (action === 'devices') console.table((await pool.query('SELECT id,login,name,address,status,last_seen FROM mp.devices ORDER BY requested_at DESC')).rows);
     else if (action === 'approve' || action === 'revoke') await decide(pool,arg,action === 'approve' ? 'approved':'revoked');
     else if (action === 'import-funnel') console.log(await importFunnel(pool,arg,extra));
     else if (action === 'serve') {
       await pool.query('SELECT 1 FROM mp.devices LIMIT 1');
-      const host = cfg.host ?? '127.0.0.1';
-      const server = createServer(pool,{...cfg,host});
-      const port = cfg.port ?? 8443;
-      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Проверьте порт.');
-      process.once('SIGINT',()=>server.close());
-      process.once('SIGTERM',()=>server.close());
-      await new Promise((resolve,reject) => {
-        server.once('error',reject).once('close',resolve);
-        server.listen(port,host,()=>console.log(`MP API https://${host}:${port}`));
+      const listener = await require('./listener.cjs').listen(pool,cfg);
+      await new Promise(resolve => {
+        process.once('SIGINT',resolve);
+        process.once('SIGTERM',resolve);
       });
+      await listener.stop();
     } else throw new Error('Команды — migrate, user, devices, approve, revoke, import-funnel, serve.');
   } finally { await pool.end(); }
 }
 if (require.main === module) main().catch(e=>{ console.error(e.message); process.exitCode=1; });
-module.exports = { createServer, accessPolicy, user, decide };
+module.exports = { createServer, accessPolicy, user, decide, poolFor, migrate };
