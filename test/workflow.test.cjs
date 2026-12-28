@@ -2119,3 +2119,143 @@ test('архив шаблонов сохраняет связанные выгр
   assert.ok(store.run(runId).progress.exportPath);
   assert.ok(await fs.stat(store.run(runId).progress.exportPath));
 });
+
+test('разные периоды одной выгрузки выполняются по очереди, даже после перезапуска и изменения списка', async t => {
+  const at = minute => new Date(2026, 11, 28, 8, minute).valueOf(); // Monday
+  t.mock.timers.enable({ apis: ['Date'], now: at(-1) });
+  const fx = await fixture(t, () => ({ body: '{"orders":[],"next":0}' }));
+  const { store, service, user } = fx;
+  const daily = { days: [0, 1, 2, 3, 4, 5, 6], time: '08:00', lookbackDays: 14 };
+  const weekly = { days: [1], time: '08:00', lookbackDays: 60 };
+  const values = '{"limit":5,"dateFrom":"2026-12-01","dateTo":"2026-12-02"}';
+  const spec = { name: 'История', format: 'xlsx', entries: [{ templateId: 'wb-orders', values }] };
+  const id = service.saveJob(user, { ...spec, schedule: [daily, weekly] });
+  const runs = [];
+  async function tick(minute, scheduler = service) {
+    t.mock.timers.setTime(at(minute));
+    await scheduler.startScheduled(at(minute), key => runs.push(key));
+  }
+  await tick(0);
+  assert.equal(runs.length, 1);
+  assert.deepEqual(store.run(runs[0]).snapshot.sources[0].values, { limit: 5, dateFrom: '2026-12-14', dateTo: '2026-12-27' });
+  assert.equal(store.job(id).pending_at, at(10));
+  await tick(10);
+  assert.equal(store.job(id).pending_at, at(20));
+  await fx.run(runs[0]);
+  service.saveJob(user, { ...spec, id, schedule: [weekly, daily, { days: [2], time: '10:00' }] });
+  const reopened = new Store(store.root);
+  try {
+    await tick(19, new Service(reopened));
+    assert.equal(runs.length, 1);
+    await tick(20, new Service(reopened));
+  } finally { reopened.close(); }
+  assert.equal(runs.length, 2);
+  assert.deepEqual(store.run(runs[1]).snapshot.sources[0].values, { limit: 5, dateFrom: '2026-10-29', dateTo: '2026-12-27' });
+  const summary = service.runSummary(user, runs[1]);
+  assert.equal(summary.scheduledFor, at(0));
+  assert.equal(summary.lookbackDays, 60);
+  await fx.run(runs[1]);
+  assert.equal(fx.requests.length, 3); // 14 days followed by two 30-day batches
+  await tick(21);
+  assert.equal(runs.length, 2);
+  assert.equal(store.job(id).value.entries[0].values, values);
+  const manual = store.run(service.createRun(user, { kind: 'job', jobId: id }));
+  assert.deepEqual(manual.snapshot.sources[0].values, JSON.parse(values));
+});
+
+test('пересечения с одинаковым периодом объединяются, удаление правила очищает только его ожидание', async t => {
+  const at = (h, m = 0) => new Date(2026, 11, 28, h, m).valueOf();
+  t.mock.timers.enable({ apis: ['Date'], now: at(7) });
+  const { store, service, user } = await fixture(t);
+  const a = { days: [1, 3], time: '08:00', intervalHours: 2, endTime: '12:00' };
+  const b = { days: [1], time: '10:00' };
+  const spec = { name: 'Склады', format: 'csv', entries: [{ templateId: 'wb-orders' }] };
+  const id = service.saveJob(user, { ...spec, schedule: a });
+  const runs = [];
+  const tick = async now => {
+    t.mock.timers.setTime(now);
+    await service.startScheduled(now, key => runs.push(key));
+  };
+  await tick(at(8));
+  service.saveJob(user, { ...spec, id, schedule: [a, b] });
+  store.updateRun(runs[0], 'completed', {});
+  await tick(at(10));
+  assert.equal(store.job(id).pending_at, null);
+  assert.equal(runs.length, 2);
+  await tick(at(12));
+  assert.equal(store.job(id).pending_slot, at(12));
+  service.saveJob(user, { ...spec, id, schedule: a });
+  assert.equal(store.job(id).pending_at, at(12, 10));
+  store.updateRun(runs[1], 'completed', {});
+  await tick(at(12, 10));
+  assert.equal(runs.length, 3);
+  service.saveJob(user, { ...spec, id, schedule: null });
+  await tick(at(12, 10) + 7 * 86400000);
+  assert.equal(runs.length, 3);
+});
+
+test('проверка периодов и перенос нескольких расписаний выключенными', async t => {
+  const { service, user } = await fixture(t);
+  const target = await fixture(t);
+  const a = { days: [1], time: '06:30', lookbackDays: 14 };
+  const b = { days: [2, 4], time: '08:15', intervalHours: 4 };
+  assert.throws(() => validateSchedule([]), /Добавьте/);
+  assert.throws(() => validateSchedule([a, { ...a, days: [1, 1] }]), /повторяются/);
+  for (const lookbackDays of [0, -1, 1.5, '7', null, 36601]) {
+    assert.throws(() => validateSchedule([b, { ...a, lookbackDays }]), /предыдущих дней/);
+  }
+  const spec = { name: 'Воронка', format: 'csv', schedule: [a, b] };
+  const templateId = service.saveDraft(user, JSON.stringify({ name: 'Без периода', connectionId: 'wildberries',
+    endpointId: 'marketplace', method: 'GET', path: '/test', available: true, response: { rows: 'items' } }));
+  service.publish(user, templateId);
+  assert.throws(() => service.saveJob(user, { ...spec, entries: [{ templateId }] }), /период в шаблоне/);
+  const jobId = service.saveJob(user, { ...spec, entries: [{ templateId: 'wb-orders' }] });
+  const content = service.pack(user, { jobId });
+  assert.deepEqual(target.service.previewImport(target.user, content, {}).jobs[0].schedule, spec.schedule);
+  target.service.import(target.user, content, { publish: true });
+  const [job] = target.store.jobs();
+  assert.equal(job.value.schedule, null);
+  assert.deepEqual(job.value.importedSchedule, spec.schedule);
+  target.service.saveJob(target.user, { ...job.value, schedule: job.value.importedSchedule });
+  assert.deepEqual(target.store.job(job.id).value.schedule, spec.schedule);
+});
+
+test('старая база с отложенным запуском сохраняет его при добавлении второго расписания', async t => {
+  const { store, service, user } = await fixture(t);
+  const rule = { days: [1], time: '10:00' };
+  const id = service.saveJob(user, { name: 'Старая', format: 'xlsx', entries: [{ templateId: 'wb-orders' }], schedule: rule });
+  store.scheduleJob(id, 100, 200, 100);
+  store.db.exec('ALTER TABLE jobs DROP COLUMN schedule_states');
+  const upgraded = new Store(store.root);
+  try {
+    const saved = upgraded.job(id);
+    assert.deepEqual(saved.value.schedule, rule);
+    new Service(upgraded).saveJob(user, { ...saved.value, schedule: [rule, { days: [2], time: '11:00' }] });
+    const job = upgraded.job(id);
+    assert.equal(job.pending_at, 200);
+    assert.deepEqual(job.schedule_states[0], { cursor: 100, pendingAt: 200, pendingSlot: 100 });
+    assert.equal(job.schedule_states[1].pendingAt, null);
+  } finally { upgraded.close(); }
+});
+
+test('воронка за 14 полных дней с другими именами дат разбивается по суткам и проверяется при публикации', async t => {
+  const { service, store, user } = await fixture(t);
+  const definition = dailyTemplate('beginDate', 'endDate');
+  const templateId = service.saveDraft(user, stringify(definition));
+  service.publish(user, templateId);
+  const schedule = { days: [1], time: '08:00', lookbackDays: 14 };
+  const values = '{"beginDate":"2026-10-31","endDate":"2026-10-31","sku":9223372036854775807}';
+  const id = service.saveJob(user, { name: 'Воронка', format: 'csv', schedule, entries: [{ templateId, values }] });
+  const now = new Date(2027, 0, 4, 8).valueOf();
+  store.scheduleJob(id, now - 1, null, null);
+  const runs = [];
+  await service.startScheduled(now, key => runs.push(key));
+  const source = store.run(runs[0]).snapshot.sources[0];
+  const parts = [...batches(source, source.values)];
+  assert.equal(parts.length, 14);
+  assert.equal(parts[0].beginDate, '2026-12-21');
+  assert.equal(parts.at(-1).endDate, '2027-01-03');
+  assert.ok(parts.every(item => item.beginDate === item.endDate && String(item.sku) === '9223372036854775807'));
+  service.saveDraft(user, stringify({ ...definition, id: templateId, period: { ...definition.period, maxDays: 7 } }));
+  assert.match(service.previewPublish(user, templateId).jobs[0].issues[0], /Расписание 1.*7/);
+});

@@ -216,6 +216,7 @@ textarea.code { font: 12px/1.55 'Cascadia Code', Consolas, monospace; background
 .dictionary-list { display: grid; gap: 4px; max-height: 180px; overflow: auto; margin: 6px 0; }
 .dictionary-list button { justify-content: start; white-space: normal; text-align: left; overflow-wrap: anywhere; }
 .days { display: flex; flex-wrap: wrap; gap: 11px; }
+.schedule-settings { margin: 0; padding: 0; border: 0; min-width: 0; }
 .notice.schedule-preview { color: var(--primary-dark); background: var(--primary-soft); border-color: var(--line); }
 .pre { margin: 0; max-height: 350px; overflow: auto; white-space: pre-wrap; word-break: break-word; padding: 12px; background: #f3f7f3; border: 1px solid var(--line); border-radius: 8px; }
 .scroll-area { display: grid; gap: 8px; }

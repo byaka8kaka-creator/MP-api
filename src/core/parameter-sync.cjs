@@ -2,6 +2,7 @@ const { createHash } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { InputError, pathParts, stringify } = require('./json.cjs');
 const { inputValues, unknownParameters, validateGraph } = require('./model.cjs');
+const { schedulePeriodIssue } = require('./schedule.cjs');
 const { jobValues } = require('./config-package.cjs');
 const { processingTemplates } = require('./processing-plan.cjs');
 
@@ -106,6 +107,8 @@ function parameterIssues(job, published, day = new Date()) {
     const issue = parameterIssue(template, raw, day);
     if (issue) issues.push(`${label}. ${issue}`);
   }
+  const scheduleIssue = schedulePeriodIssue(job.schedule, job.entries.map(entry => published.get(entry.templateId)));
+  if (scheduleIssue) issues.push(scheduleIssue);
   job.entries.forEach((entry, index) => check(entry.templateId, entry.values, `Источник ${index + 1}`));
   for (const key of dependencies) check(key, {}, `Зависимый запрос «${published.get(key)?.name}»`);
   return issues;

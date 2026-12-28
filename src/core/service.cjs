@@ -5,7 +5,7 @@ const { InputError, object, publicValue, readJson, stringify } = require('./json
 const { demand, folder, id, inputValues, profileFor, text, validateConnection, validateGraph, validateTemplate } = require('./model.cjs');
 const { generalLog, logEvent, logTail, preview, referenceValues, runLog, sample } = require('./datasets.cjs');
 const { processingDefaults, processingSteps, validateProcessing } = require('./processings.cjs');
-const { scheduleDecision, validateSchedule } = require('./schedule.cjs');
+const { scheduleDecision, schedulePeriodIssue, validateSchedule } = require('./schedule.cjs');
 const { campaignRecipe, planCampaignReport } = require('./campaign-report.cjs');
 const { validateWorkbook, validateWorkbookSources } = require('./workbook-processing.cjs');
 const { processingDependencies, processingSheets, processingTemplates, workbookPlan } = require('./processing-plan.cjs');
@@ -662,6 +662,10 @@ class Service {
     const { sources } = !imported || value.campaignReport === true ? this.planSources(owner, entries, false, new Date()) : {};
     demand(['xlsx', 'csv'].includes(value.format), 'Выберите XLSX или CSV.');
     const schedule = validateSchedule(value.schedule);
+    if (schedule) {
+      const issue = schedulePeriodIssue(schedule, entries.map(entry => this.store.template(entry.templateId)?.published));
+      demand(!issue, issue);
+    }
     const exportDirectory = value.exportDirectory ?? existing?.value.exportDirectory ?? '';
     demand(typeof exportDirectory === 'string' &&
       (!exportDirectory || path.isAbsolute(exportDirectory) && !exportDirectory.includes('\0')), 'Укажите полный путь к папке сохранения.');
@@ -706,7 +710,7 @@ class Service {
     this.store.deleteJob(job.id);
   }
 
-  createRun(user, value, now = Date.now()) {
+  createRun(user, value, now = Date.now(), lookbackDays) {
     const runDay = new Date(now);
     if (value.kind === 'job') {
       const job = this.store.job(id(value.jobId));
@@ -716,7 +720,20 @@ class Service {
         const [issue] = this.jobIssues(actor, job.value);
         demand(!issue, issue);
       }
-      const snapshot = { format: job.value.format, ...this.planSources(actor, job.value.entries, false, runDay),
+      let entries = job.value.entries;
+      if (lookbackDays) {
+        const templates = entries.map(entry => this.store.template(entry.templateId)?.published);
+        const issue = schedulePeriodIssue({ lookbackDays }, templates);
+        demand(!issue, issue);
+        entries = entries.map((entry, index) => {
+          const period = templates[index]?.period;
+          if (!period) return entry;
+          return { ...entry, values: { ...jobValues(entry.values),
+            [period.from]: { daysFromRun: -lookbackDays }, [period.to]: { daysFromRun: -1 } } };
+        });
+      }
+      const snapshot = { format: job.value.format, ...this.planSources(actor, entries, false, runDay),
+        ...(lookbackDays ? { lookbackDays } : {}),
         exportDirectory: job.value.exportDirectory,
         scheduledFor: value.scheduledFor ?? null };
       if (job.value.workbookProcessingId) {
@@ -755,7 +772,8 @@ class Service {
       (canConfigure(user) || processingTemplates(item, lookup).every(templateId => this.store.template(templateId)?.published?.available)) &&
       savedWorkbookSources(run, item, lookup)).map(item => item.id);
     return {
-      ...summary, workbookChoices, workbookProcessingName: snapshot.workbook?.processing.name ?? (snapshot.campaignReport ? 'Свод РК' : undefined),
+      ...summary, scheduledFor: snapshot.scheduledFor, lookbackDays: snapshot.lookbackDays, workbookChoices,
+      workbookProcessingName: snapshot.workbook?.processing.name ?? (snapshot.campaignReport ? 'Свод РК' : undefined),
       sources: snapshot.sources.map(source => {
         const values = { ...(source.resolved ?? source.values) };
         for (const name of Object.keys(source.liveReferences ?? {})) {
@@ -826,16 +844,17 @@ class Service {
       let runId;
       let failure;
       this.store.transaction(() => {
-        if (this.store.job(job.id)?.deleted_at !== null) return;
-        this.store.scheduleJob(job.id, cursor, pendingAt, pendingSlot);
+        const current = this.store.job(job.id);
+        if (current?.deleted_at !== null || stringify(current.value.schedule) !== stringify(job.value.schedule)) return;
+        this.store.scheduleJob(job.id, cursor, pendingAt, pendingSlot, decision.states);
         if (!start) return;
         const user = this.store.user(job.owner);
         try {
-          runId = this.createRun(user, { kind: 'job', jobId: job.id, scheduledFor }, now);
+          runId = this.createRun(user, { kind: 'job', jobId: job.id, scheduledFor }, now, decision.lookbackDays);
         } catch (error) {
           failure = error instanceof InputError ? error.message : 'Не удалось запланировать выгрузку.';
           const id = this.store.createRun({ owner: job.owner, jobId: job.id, name: job.value.name, kind: 'job',
-            snapshot: { sources: [], scheduledFor } });
+            snapshot: { sources: [], scheduledFor, lookbackDays: decision.lookbackDays } });
           this.store.updateRun(id, 'failed', { error: failure });
           runId = id;
         }

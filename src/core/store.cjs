@@ -5,6 +5,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { runCalendar } = require('./dates.cjs');
 const { parseJson, stringify } = require('./json.cjs');
 const { demand, positive, text, validateConnection, validateTemplate } = require('./model.cjs');
+const { initialScheduleState } = require('./schedule.cjs');
 const presets = require('./presets.cjs');
 
 const START_PASSWORD = 'MPadmin2026!';
@@ -62,7 +63,7 @@ class Store {
       );
       CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY, owner TEXT REFERENCES users(id), value TEXT NOT NULL,
-        schedule_cursor INTEGER NOT NULL, pending_at INTEGER, pending_slot INTEGER, deleted_at INTEGER
+        schedule_cursor INTEGER NOT NULL, pending_at INTEGER, pending_slot INTEGER, deleted_at INTEGER, schedule_states TEXT
       );
       CREATE TABLE IF NOT EXISTS runs (
         id TEXT PRIMARY KEY, job_id TEXT REFERENCES jobs(id), owner TEXT REFERENCES users(id), state TEXT NOT NULL,
@@ -85,6 +86,9 @@ class Store {
     this.transaction(() => {
       if (!this.db.prepare('PRAGMA table_info(jobs)').all().some(column => column.name === 'deleted_at')) {
         this.db.exec('ALTER TABLE jobs ADD COLUMN deleted_at INTEGER');
+      }
+      if (!this.db.prepare('PRAGMA table_info(jobs)').all().some(column => column.name === 'schedule_states')) {
+        this.db.exec('ALTER TABLE jobs ADD COLUMN schedule_states TEXT');
       }
       if (!this.db.prepare('PRAGMA table_info(templates)').all().some(column => column.name === 'archived_at')) {
         this.db.exec('ALTER TABLE templates ADD COLUMN archived_at INTEGER');
@@ -326,32 +330,35 @@ class Store {
     const sql = owner
       ? 'SELECT * FROM jobs WHERE deleted_at IS NULL AND owner = ? ORDER BY rowid'
       : 'SELECT * FROM jobs WHERE deleted_at IS NULL ORDER BY rowid';
-    return this.db.prepare(sql).all(...(owner ? [owner] : [])).map(row => decode(row, ['value']));
+    return this.db.prepare(sql).all(...(owner ? [owner] : [])).map(row => decode(row, ['value', 'schedule_states']));
   }
 
   job(id) {
-    return decode(this.db.prepare('SELECT * FROM jobs WHERE id = ?').get(id), ['value']);
+    return decode(this.db.prepare('SELECT * FROM jobs WHERE id = ?').get(id), ['value', 'schedule_states']);
   }
 
   deleteJob(id) {
-    this.db.prepare('UPDATE jobs SET deleted_at = ?, pending_at = NULL, pending_slot = NULL WHERE id = ? AND deleted_at IS NULL')
+    this.db.prepare('UPDATE jobs SET deleted_at = ?, pending_at = NULL, pending_slot = NULL, schedule_states = NULL WHERE id = ? AND deleted_at IS NULL')
       .run(Date.now(), id);
   }
 
   putJob(job, owner, unchangedSchedule, now = Date.now()) {
+    const previous = this.job(job.id);
+    const state = unchangedSchedule && previous
+      ? { cursor: previous.schedule_cursor, pendingAt: previous.pending_at, pendingSlot: previous.pending_slot, states: previous.schedule_states }
+      : job.schedule ? initialScheduleState(previous, job.schedule, now) : { cursor: now };
     return this.db.prepare(`
-      INSERT INTO jobs (id, owner, value, schedule_cursor) VALUES (?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET value = excluded.value,
-        schedule_cursor = CASE WHEN ? THEN jobs.schedule_cursor ELSE excluded.schedule_cursor END,
-        pending_at = CASE WHEN ? THEN jobs.pending_at ELSE NULL END,
-        pending_slot = CASE WHEN ? THEN jobs.pending_slot ELSE NULL END
+      INSERT INTO jobs (id, owner, value, schedule_cursor, pending_at, pending_slot, schedule_states) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET value = excluded.value, schedule_cursor = excluded.schedule_cursor,
+        pending_at = excluded.pending_at, pending_slot = excluded.pending_slot, schedule_states = excluded.schedule_states
       WHERE jobs.deleted_at IS NULL
-    `).run(job.id, owner, stringify(job), now, Number(unchangedSchedule), Number(unchangedSchedule), Number(unchangedSchedule));
+    `).run(job.id, owner, stringify(job), state.cursor, state.pendingAt ?? null, state.pendingSlot ?? null,
+      state.states ? stringify(state.states) : null);
   }
 
-  scheduleJob(id, cursor, pendingAt, pendingSlot) {
-    this.db.prepare('UPDATE jobs SET schedule_cursor = ?, pending_at = ?, pending_slot = ? WHERE id = ? AND deleted_at IS NULL')
-      .run(cursor, pendingAt, pendingSlot, id);
+  scheduleJob(id, cursor, pendingAt, pendingSlot, states = null) {
+    this.db.prepare('UPDATE jobs SET schedule_cursor = ?, pending_at = ?, pending_slot = ?, schedule_states = ? WHERE id = ? AND deleted_at IS NULL')
+      .run(cursor, pendingAt, pendingSlot, states ? stringify(states) : null, id);
   }
 
   activeJob(id) {

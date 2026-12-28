@@ -352,15 +352,55 @@ function createFolder(kind, scope) {
 
 function scheduleLabel(value) {
   if (!value) return 'Вручную';
+  if (Array.isArray(value)) return value.map(scheduleLabel).join(' • ');
+  const range = value.lookbackDays ? ` · предыдущих дней — ${value.lookbackDays}` : '';
   const days = value.days.length === 7 ? 'Ежедневно' : week.filter(([day]) => value.days.includes(day)).map(([, label]) => label).join(', ');
-  if (!value.intervalHours) return `${days} · ${value.time}`;
+  if (!value.intervalHours) return `${days} · ${value.time}${range}`;
   const interval = value.intervalHours === 1 ? 'каждый час' : `раз в ${value.intervalHours} ч`;
-  return `${days} · ${value.time}–${value.endTime ?? '23:59'} · ${interval}`;
+  return `${days} · ${value.time}–${value.endTime ?? '23:59'} · ${interval}${range}`;
 }
 
 function scheduleEditor(job) {
   const preset = job?.schedule ?? job?.importedSchedule;
   const enabled = checkbox('Запуск по расписанию', Boolean(job?.schedule));
+  const list = stack();
+  const items = [];
+  const settings = h('fieldset', { class: 'schedule-settings stack' }, list,
+    cluster(btn('Добавить расписание', () => add(), 'compact')),
+    h('small', { class: 'caption' }, 'При совпадении времени одинаковые периоды выгружаются один раз. Для разных периодов запуски выполняются по очереди.'));
+  function toggle() {
+    settings.hidden = settings.disabled = !enabled.control.checked;
+  }
+  function renumber() {
+    items.forEach((item, index) => {
+      item.title.textContent = `Расписание ${index + 1}`;
+      item.remove.hidden = items.length === 1;
+    });
+  }
+  function add(rule) {
+    const item = scheduleRuleEditor(rule);
+    item.remove = btn('Убрать', () => {
+      items.splice(items.indexOf(item), 1);
+      card.remove();
+      renumber();
+    }, 'compact ghost');
+    const card = h('div', { class: 'source-card' }, cluster(item.title, item.remove), item.node);
+    items.push(item);
+    list.append(card);
+    renumber();
+    if (!rule && items.length > 1) card.scrollIntoView({ block: 'nearest' });
+  }
+  for (const rule of Array.isArray(preset) ? preset : [preset]) add(rule);
+  enabled.control.addEventListener('change', toggle);
+  toggle();
+  return { node: [enabled.label, settings], value() {
+    if (!enabled.control.checked) return null;
+    const schedules = items.map(item => item.value());
+    return schedules.length === 1 ? schedules[0] : schedules;
+  } };
+}
+
+function scheduleRuleEditor(preset) {
   const days = week.map(([day, label]) => [day, checkbox(label, preset?.days.includes(day) ?? false)]);
   const frequency = select([['once', 'Один раз в день'], ['repeat', 'Каждые N часов']], preset?.intervalHours ? 'repeat' : 'once');
   const start = input(preset?.time ?? '09:00', { type: 'time', required: true });
@@ -369,12 +409,17 @@ function scheduleEditor(job) {
   const startLabel = h('span');
   const repeatFields = fields(field('Интервал в часах', interval), field('Повторять до', end, 'Включительно, в пределах того же дня.'));
   const preview = h('div', { role: 'status' });
+  const mode = select([['default', 'Из параметров выгрузки'], ['previous', 'Предыдущие N полных дней']],
+    preset?.lookbackDays ? 'previous' : 'default');
+  const count = input(preset?.lookbackDays ?? 14, { type: 'number', min: 1, max: 36600, step: 1, required: true });
+  const range = field('Количество дней', count, 'Последний день периода — вчера. Заменяет даты во всех источниках с настроенным периодом. Ручной запуск сохраняет свои даты.');
   const settings = stack(h('div', { class: 'days' }, days.map(([, item]) => item.label)),
-    fields(field('Частота', frequency), field(startLabel, start)), repeatFields, preview);
+    fields(field('Частота', frequency), field(startLabel, start)), repeatFields, preview,
+    fields(field('Период данных', mode), range));
 
   function value() {
-    if (!enabled.control.checked) return null;
     return {
+      ...(mode.value === 'previous' ? { lookbackDays: count.valueAsNumber } : {}),
       days: days.filter(([, item]) => item.control.checked).map(([day]) => day),
       time: start.value,
       ...(frequency.value === 'repeat' ? { intervalHours: interval.valueAsNumber, endTime: end.value } : {}),
@@ -382,9 +427,8 @@ function scheduleEditor(job) {
   }
 
   function update() {
-    const repeat = enabled.control.checked && frequency.value === 'repeat';
-    settings.hidden = !enabled.control.checked;
-    start.disabled = settings.hidden;
+    const repeat = frequency.value === 'repeat';
+    range.hidden = count.disabled = mode.value !== 'previous';
     repeatFields.hidden = preview.hidden = !repeat;
     interval.disabled = end.disabled = !repeat;
     startLabel.textContent = repeat ? 'Первый запуск по времени компьютера' : 'Время компьютера';
@@ -396,11 +440,11 @@ function scheduleEditor(job) {
       h('strong', {}, `Запусков за день — ${times.length}`), h('div', { class: 'mono' }, times.join(' · ')),
     ]));
   }
-  enabled.control.addEventListener('change', update);
+  mode.addEventListener('change', update);
   frequency.addEventListener('change', update);
   for (const control of [start, interval, end]) control.addEventListener('input', update);
   update();
-  return { node: [enabled.label, settings], value };
+  return { title: h('h3'), node: settings, value };
 }
 
 function jobPage(workspace) {
@@ -415,7 +459,8 @@ function jobPage(workspace) {
     return h('tr', {},
       h('td', { class: 'title-cell' }, h('strong', {}, job.value.name),
         h('small', {}, `${job.value.format.toUpperCase()} · Источников ${job.value.entries.length}`)),
-      h('td', {}, scheduleLabel(job.value.schedule), job.pending_at && h('div', { class: 'caption' }, `Проверка ${time(job.pending_at)}`),
+      h('td', {}, [job.value.schedule].flat().map(rule => h('div', {}, scheduleLabel(rule))),
+        job.pending_at && h('div', { class: 'caption' }, `Проверка ${time(job.pending_at)}`),
         job.value.importedSchedule && h('small', { class: 'caption' }, `Импортировано · ${scheduleLabel(job.value.importedSchedule)}`)),
       h('td', {}, last ? runStatus(last) : !job.setup?.length && h('span', { class: 'caption' }, 'Ожидает запуска'),
         job.setup?.length > 0 && h('details', { class: 'fold' }, h('summary', {},
@@ -1197,6 +1242,8 @@ async function runDetails(runId, expectedView) {
   }
   function paintProgress(summary) {
     overview.replaceChildren(runStatus(summary), cluster(
+      summary.scheduledFor != null && h('small', { class: 'caption' },
+        `По расписанию ${runTime(summary.scheduledFor)}${summary.lookbackDays ? ' · предыдущих дней ' + summary.lookbackDays : ''}`),
       h('small', { class: 'caption' }, `Запуск ${runTime(summary.created)}`),
       summary.finished_at != null && h('small', { class: 'caption' }, `Завершение ${runTime(summary.finished_at)}`),
       summary.finished_at != null && h('small', { class: 'caption' }, `Длительность ${runDuration(summary)}`),
