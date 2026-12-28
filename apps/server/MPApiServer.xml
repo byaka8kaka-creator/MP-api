@@ -1,0 +1,17 @@
+<service>
+  <id>MPApiServer</id>
+  <name>MP API Server</name>
+  <description>MP API. Локальный сервер аналитики.</description>
+  <executable>C:\Program Files\nodejs\node.exe</executable>
+  <arguments>"%BASE%\server.cjs" serve</arguments>
+  <workingdirectory>%BASE%</workingdirectory>
+  <env name="MP_SERVER_CONFIG" value="C:\ProgramData\MP-API-Server\server.json"/>
+  <serviceaccount>
+    <domain>NT AUTHORITY</domain>
+    <user>LocalService</user>
+  </serviceaccount>
+  <startmode>Automatic</startmode>
+  <onfailure action="restart" delay="30 sec"/>
+  <logpath>C:\ProgramData\MP-API-Server\logs</logpath>
+  <log mode="roll"/>
+</service>

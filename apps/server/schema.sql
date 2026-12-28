@@ -1,0 +1,31 @@
+BEGIN;
+CREATE SCHEMA IF NOT EXISTS mp;
+CREATE TABLE IF NOT EXISTS mp.users (
+  login text PRIMARY KEY, salt bytea NOT NULL, verifier bytea NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mp.devices (
+  id uuid PRIMARY KEY, login text NOT NULL REFERENCES mp.users,
+  digest text NOT NULL UNIQUE, name text NOT NULL, address inet NOT NULL,
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','revoked')),
+  requested_at timestamptz NOT NULL DEFAULT now(), changed_at timestamptz, last_seen timestamptz
+);
+CREATE TABLE IF NOT EXISTS mp.access_log (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  happened_at timestamptz NOT NULL DEFAULT now(), address inet,
+  device_id uuid REFERENCES mp.devices, event text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mp.imports (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  generated_at timestamptz NOT NULL, received_at timestamptz NOT NULL DEFAULT now(),
+  checksum text NOT NULL, row_count int NOT NULL,
+  UNIQUE(generated_at,checksum)
+);
+CREATE TABLE IF NOT EXISTS mp.funnel_versions (
+  day date NOT NULL, nm_id bigint NOT NULL, generated_at timestamptz NOT NULL,
+  import_id bigint NOT NULL REFERENCES mp.imports,
+  sku text NOT NULL, title text NOT NULL, brand text NOT NULL, metrics jsonb NOT NULL,
+  PRIMARY KEY(day,nm_id,generated_at)
+);
+CREATE OR REPLACE VIEW mp.funnel_current AS
+  SELECT DISTINCT ON (day,nm_id) * FROM mp.funnel_versions ORDER BY day,nm_id,generated_at DESC;
+COMMIT;

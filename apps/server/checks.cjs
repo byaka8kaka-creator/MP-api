@@ -1,0 +1,93 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const { Pool } = require('pg');
+const Excel = require('exceljs');
+const { accessPolicy, user, decide, createServer } = require('./server.cjs');
+const { parseRows, importFunnel, summary } = require('./funnel.cjs');
+const { connectServer } = require('../../src/core/server-client.cjs');
+
+test('only loopback or the configured private LAN', () => {
+  const local = accessPolicy('127.0.0.1');
+  assert.ok(local('127.0.0.1'));
+  assert.ok(!local('192.168.10.1'));
+  const allowed = accessPolicy('192.168.10.1',['192.168.10.0/24']);
+  assert.ok(allowed('192.168.10.100'));
+  assert.ok(!allowed('192.168.11.100'));
+  assert.ok(!allowed('::ffff:192.168.10.1'));
+  for (const host of ['0.0.0.0','::','8.8.8.8','localhost']) {
+    assert.throws(() => accessPolicy(host,['192.168.0.0/16']));
+  }
+  for (const subnets of [[],['0.0.0.0/0'],['10.0.0.0/7'],['192.168.1.1'],['127.0.0.0/8']]) {
+    assert.throws(() => accessPolicy('10.0.0.2',subnets));
+  }
+});
+
+function data(count,day='2026-12-20') {
+  const book = new Excel.Workbook();
+  const sheet = book.addWorksheet('WB');
+  sheet.addRow(['Артикул WB','Артикул продавца','Название','Бренд','Статистика (JSON)']);
+  const metrics = { period:{ start:day,end:day }, orderCount:404,buyoutCount:count,cancelCount:9 };
+  sheet.addRow([123,'5651234у','Корм','WB', JSON.stringify({selected:metrics,past:{orderCount:1}})]);
+  return book;
+}
+
+test('daily selected only, preserve article suffix, reject conflicting rows', () => {
+  const sheet = data(339).worksheets[0];
+  const [item] = parseRows(sheet);
+  assert.equal(item.sku,'5651234у');
+  assert.equal(item.metrics.orderCount,404);
+  assert.equal(item.metrics.past,undefined);
+  sheet.addRow(data(185).worksheets[0].getRow(2).values);
+  assert.throws(() => parseRows(sheet),/Строка 3/);
+  assert.throws(() => parseRows(data(100,'2026-02-31').worksheets[0]));
+});
+
+const dbName = process.env.MP_TEST_DB;
+test('isolated PostgreSQL + TLS + desktop enrolment', { skip: !dbName }, async t => {
+  assert.match(dbName,/^mp_test_[a-z0-9_]+$/);
+  const pool = new Pool({database:dbName});
+  t.after(() => pool.end());
+  assert.equal((await pool.query("SELECT to_regnamespace('mp')")).rows[0].to_regnamespace,null);
+  const sql = await fs.readFile(__dirname+'/schema.sql','utf8');
+  await pool.query(sql);
+  await pool.query(sql);
+  const folder = await fs.mkdtemp(require('node:path').join(require('node:os').tmpdir(),'mp-test-'));
+  const file = folder + '/daily.xlsx';
+  t.after(() => fs.rm(folder,{recursive:true,force:true}));
+  const recent = '2026-12-28T13:41:22+03:00';
+  t.mock.timers.enable({ apis:['Date'],now:Date.UTC(2027,0,1) });
+  await data(339).xlsx.writeFile(file);
+  await importFunnel(pool,file,recent);
+  assert.ok((await importFunnel(pool,file,recent)).duplicate);
+  await data(185).xlsx.writeFile(file);
+  await assert.rejects(importFunnel(pool,file,recent),/отменён/);
+  await importFunnel(pool,file,'2026-12-24T11:00:00Z');
+  await data(123,'2026-12-18').xlsx.writeFile(file);
+  await importFunnel(pool,file,recent);
+  t.mock.timers.reset();
+  const days = await summary(pool);
+  assert.equal(days[0].buyouts,'339');
+  assert.equal(days[1].products,null);
+  const server = createServer(pool,{host:'127.0.0.1',cert:process.env.MP_TEST_CERT,key:process.env.MP_TEST_KEY});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>server.close());
+  const password = require('node:crypto').randomBytes(18).toString('hex');
+  await user(pool,'tester',password);
+  const devices = new Map();
+  const check = (pw=password,id='1')=>connectServer({
+    setting:k=>devices.get(k),saveSetting:(k,v)=>devices.set(k,v),
+  }, {encrypt:x=>x,decrypt:x=>x}, {id}, {
+    address:'https://127.0.0.1:'+server.address().port,login:'tester',password:pw,
+  });
+  await assert.rejects(check('bad'),/логин/);
+  const request = await check();
+  assert.equal(request.status,'pending');
+  assert.equal(request.days,undefined);
+  await decide(pool,request.id,'approved');
+  assert.deepEqual((await check()).days,days);
+  assert.equal((await check(password,'2')).status,'pending');
+  await decide(pool,request.id,'revoked');
+  assert.equal((await check()).status,'revoked');
+  await assert.rejects(decide(pool,request.id,'approved'));
+});

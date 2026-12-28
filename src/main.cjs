@@ -221,6 +221,8 @@ async function actions(action, value) {
   if (action === 'changePassword') return store.changePassword(user.id, value.current, value.password);
   demand(!user.must_change, 'Смените стартовый пароль.');
   switch (action) {
+    case 'serverConnect':
+      return require('./core/server-client.cjs').connectServer(store, vault(), user, value);
     case 'workspace':
       return { ...service.workspace(user), workerIssue, quitting };
     case 'connection':

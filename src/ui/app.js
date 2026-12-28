@@ -1345,6 +1345,8 @@ function settingsPage(workspace) {
   return [
     header('Настройки', 'Аккаунты и хранение данных на этом компьютере.'),
     stack(
+      section('MP API Server', btn('Подключиться', serverConnect, 'compact primary'),
+        h('div', { class: 'card-body caption' }, 'Просмотр дневной воронки WB. Новый компьютер нужно подтвердить на сервере. Локальные расписания продолжают работать.')),
       section('Аккаунт', btn('Изменить пароль', passwordEditor, 'compact'),
         h('div', { class: 'card-body' }, h('strong', {}, state.user.username), ' · ', roles[state.user.role])),
       admin && section('Срок хранения', btn('Изменить', () => retentionEditor(workspace.retention), 'compact'),
@@ -1364,6 +1366,31 @@ function settingsPage(workspace) {
         h('div', { class: 'card-body caption' }, 'Закрытие окна оставляет расписание активным в системном трее.')),
     ),
   ];
+}
+
+function serverConnect() {
+  const address = input('', { type: 'url', required: true, placeholder: 'https://server:8443' });
+  const login = input('', { required: true, autocomplete: 'off' });
+  const password = input('', { type: 'password', required: true, autocomplete: 'off' });
+  formModal('Подключение к MP API Server', [
+    field('Локальный адрес HTTPS', address), field('Серверный логин', login), field('Пароль сервера', password),
+    h('p', { class: 'caption' }, 'Используйте только адрес, выданный администратором. Пароль не сохраняется.'),
+  ], 'Подключиться', async () => {
+    const result = await call('serverConnect', { address: address.value, login: login.value.trim(), password: password.value });
+    password.value = '';
+    if (result.status !== 'approved') {
+      modal('Доступ к серверу', stack(h('p', {}, result.status === 'pending'
+        ? 'Сверьте номер заявки с администратором. После подтверждения подключитесь снова.'
+        : 'Доступ устройства отозван. Обратитесь к администратору.'), h('code', {}, result.id)));
+      return;
+    }
+    modal('Воронка WB на сервере', stack(
+      h('p', { class: 'caption' }, 'Последние 366 дней до последней загрузки. Учитываются только строки selected. Наличие строк не гарантирует полноту дня.'),
+      result.days.length ? table(['Дата', 'Карточек', 'Заказано', 'Выкуплено', 'Отменено', 'Данные'], result.days.map(day =>
+        h('tr', {}, [day.date, day.products, day.orders, day.buyouts, day.cancellations,
+          !day.products ? 'Нет строк' : day.versions > 1 ? 'Разные версии' : 'Есть строки'].map(v => h('td', {}, v ?? '—')))))
+        : h('p', {}, 'На сервере ещё нет данных воронки.')));
+  });
 }
 
 function passwordEditor() {

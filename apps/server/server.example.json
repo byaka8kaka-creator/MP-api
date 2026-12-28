@@ -1,0 +1,11 @@
+{
+  "host": "127.0.0.1",
+  "port": 8443,
+  "allowed": [],
+  "cert": "C:/ProgramData/MP-API-Server/cert.pem",
+  "key": "C:/ProgramData/MP-API-Server/key.pem",
+  "dbPort": 5432,
+  "database": "mp_api",
+  "user": "mp_runtime",
+  "password": ""
+}

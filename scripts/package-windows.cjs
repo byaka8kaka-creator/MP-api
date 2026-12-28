@@ -11,7 +11,7 @@ packager({
   prune: true,
   asar: true,
   overwrite: true,
-  ignore: /^\/(?:data|exports|logs|dist|test|scripts|\.git)(?:\/|$)/,
+  ignore: /^\/(?:apps|data|exports|logs|dist|test|scripts|\.git)(?:\/|$)/,
 }).then(paths => {
   for (const location of paths) console.log(location);
 }).catch(error => {

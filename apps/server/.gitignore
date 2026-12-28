@@ -1,0 +1,6 @@
+*.pem
+*.key
+*.pfx
+*.local.json
+server.json
+*.exe
