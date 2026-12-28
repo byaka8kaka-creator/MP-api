@@ -140,3 +140,15 @@ test('administration and changing the active listener without restarting', {skip
   assert.equal(result.listener.online,true);
   await assert.rejects(connect(),/сеть/);
 });
+
+test('standalone CLI needs no PATH or database for self-test', async () => {
+  const path = require('node:path');
+  const output = require('node:child_process').execFileSync(process.execPath,
+    [path.join(__dirname,'server.cjs'),'self-test'],
+    { cwd:require('node:os').tmpdir(), env:{PATH:''}, encoding:'utf8' });
+  assert.ok(output.includes(require('./package.json').version));
+  assert.match(output,/\| OK\s*$/);
+  for (const [file,exe] of [['Server.cmd','%~dp0runtime\\node.exe'],['MPApiServer.xml','%BASE%\\runtime\\node.exe']]) {
+    assert.ok((await fs.readFile(path.join(__dirname,file),'utf8')).includes(exe));
+  }
+});

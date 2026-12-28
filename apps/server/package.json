@@ -1,6 +1,6 @@
 {
   "name": "mp-api-server",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "engines": {
     "node": ">=24"
@@ -9,7 +9,8 @@
     "start": "node server.cjs serve",
     "admin": "electron admin/main.cjs",
     "migrate": "node server.cjs migrate",
-    "test": "node --test checks.cjs"
+    "test": "node --test checks.cjs",
+    "package:windows": "node ../../scripts/package-server.cjs"
   },
   "dependencies": {
     "exceljs": "4.4.0",

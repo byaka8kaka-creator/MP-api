@@ -142,6 +142,13 @@ async function migrate(pool) {
 
 async function main() {
   const [action,arg,extra] = process.argv.slice(2);
+  if (action === 'self-test') {
+    const { version } = require('./package.json');
+    require('./listener.cjs');
+    for (const file of ['schema.sql','grant-runtime.sql','MPApiServer.xml']) fs.accessSync(__dirname+'/'+file);
+    console.log(`MP API Server ${version} | Node.js ${process.versions.node} | ${process.platform} ${process.arch} | OK`);
+    return;
+  }
   if (!process.env.MP_SERVER_CONFIG) throw new Error('Укажите путь MP_SERVER_CONFIG.');
   const cfg = JSON.parse(fs.readFileSync(process.env.MP_SERVER_CONFIG,'utf8').replace(/^\uFEFF/,''));
   const pool = poolFor(cfg);
@@ -151,6 +158,18 @@ async function main() {
     else if (action === 'devices') console.table((await pool.query('SELECT id,login,name,address,status,last_seen FROM mp.devices ORDER BY requested_at DESC')).rows);
     else if (action === 'approve' || action === 'revoke') await decide(pool,arg,action === 'approve' ? 'approved':'revoked');
     else if (action === 'import-funnel') console.log(await importFunnel(pool,arg,extra));
+    else if (action === 'check') {
+      const row = (await pool.query(`SELECT current_database() AS database,
+        current_setting('server_version') AS version, current_user AS role,
+        has_table_privilege('mp.listener','INSERT') AND has_table_privilege('mp.listener','UPDATE') AND has_table_privilege('mp.listener','SELECT') AS listener,
+        has_table_privilege('mp.users','UPDATE') AS privileged`)).rows[0];
+      if (!row.listener || row.privileged) throw new Error('Проверьте права роли службы.');
+      await pool.query('SELECT 1 FROM mp.devices,mp.funnel_current LIMIT 0');
+      const target = await require('./listener.cjs').network(pool,cfg);
+      const server = createServer(pool,{...cfg,...target});
+      server.close();
+      console.log(`PostgreSQL ${row.version} / ${row.database} / ${row.role} | TLS OK | ${target.host}:${target.port}`);
+    }
     else if (action === 'serve') {
       await pool.query('SELECT 1 FROM mp.devices LIMIT 1');
       const listener = await require('./listener.cjs').listen(pool,cfg);
@@ -159,8 +178,8 @@ async function main() {
         process.once('SIGTERM',resolve);
       });
       await listener.stop();
-    } else throw new Error('Команды — migrate, user, devices, approve, revoke, import-funnel, serve.');
+    } else throw new Error('Команды — self-test, check, migrate, user, devices, approve, revoke, import-funnel, serve.');
   } finally { await pool.end(); }
 }
-if (require.main === module) main().catch(e=>{ console.error(e.message); process.exitCode=1; });
 module.exports = { createServer, accessPolicy, user, decide, poolFor, migrate };
+if (require.main === module) main().catch(e=>{ console.error(e.message); process.exitCode=1; });
