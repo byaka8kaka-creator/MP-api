@@ -74,7 +74,7 @@ async function prepare(file,source,generated) {
     details:[names[source],basename(file),generated,'Строк '+rows.length,'Карточек '+new Set(rows.map(r=>r.nm_id)).size,
       days.length?'Дней '+days.length+' ('+days[0]+' … '+days.at(-1)+')':null,quantity===null?null:'Остаток '+quantity+' шт.'].filter(Boolean).join('\n')};
 }
-module.exports={prepare,persist,names};
+module.exports={prepare,persist,names,formats,parseReport};
 
 // A missing day is unknown, even when both adjacent days have zero orders.
 async function coverage(pool) {

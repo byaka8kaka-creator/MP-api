@@ -167,9 +167,13 @@ async function preview(store, run, source, offset) {
 }
 
 async function* referenceValues(store, run, reference, index = 0, signal, inputs) {
+  yield* extractReferences(records(store, run, index, signal), reference, inputs);
+}
+
+async function* extractReferences(rows, reference, inputs) {
   const { filter } = reference;
   const allowed = filter && new Set(filter.values.map(value => stringify(value)));
-  for await (const row of records(store, run, index, signal)) {
+  for await (const row of rows) {
     if (allowed && !allowed.has(stringify(get(row, filter.path)))) continue;
     const items = reference.expand === undefined ? [row] : get(row, reference.expand);
     demand(Array.isArray(items), `В ответе зависимого запроса отсутствует массив «${reference.expand}».`);
@@ -642,4 +646,4 @@ async function prune(store, now = Date.now()) {
 }
 
 module.exports = { exportRun, fileName, generalLog, logEvent, logTail, pageFile, preview, previewProcessing, prune, readSample, records,
-  referenceValues, runLog, sample, saveSample, writePage };
+  extractReferences, referenceValues, runLog, sample, saveSample, writePage };

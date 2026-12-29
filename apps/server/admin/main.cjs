@@ -25,10 +25,27 @@ async function open() {
   win.removeMenu();
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
   win.webContents.on('will-navigate',e=>e.preventDefault());
-  let picked;
+  let picked,active;
+  win.on('close',event=>{
+    if (active) {
+      event.preventDefault();
+      dialog.showMessageBox(win,{message:'Дождитесь окончания запроса или остановите его перед выходом.'});
+    }
+  });
   ipcMain.handle('admin',async (event,action,data)=>{
     if (event.sender!==win.webContents || event.senderFrame!==win.webContents.mainFrame || event.senderFrame.url!==url) return {error:'Доступ закрыт.'};
     try {
+      if (action==='stop') { active?.abort(); return {}; }
+      if (action==='execute') {
+        if (active) return {error:'Уже выполняется запрос.'};
+        active=new AbortController();
+        try {
+          const result=await require('../execute.cjs').execute(pool,path.dirname(adminFile),data,{
+            signal:active.signal,progress:message=>win.webContents.send('progress',message)
+          });
+          return {result};
+        } finally { active=null; }
+      }
       if (['checkKey','saveKey','clearKey'].includes(action)) {
         return {result:await require('../catalog.cjs').credential(pool,path.dirname(adminFile),action,data)};
       }
@@ -75,6 +92,10 @@ async function open() {
       const result = await administer(pool,runtime,action,data);
       return { result };
     } catch (e) {
+      if (action==='execute') {
+        const {InputError}=require(require('../catalog.cjs').core+'/json.cjs');
+        return {error:e instanceof InputError?e.message:'Проверьте подключение к базе и журнал API.'};
+      }
       const known = ['Создайте роль','Проверьте','Адрес отсутствует','Укажите локальный','Разрешены только','Обновите список','Логин —','Пользователь не найден'];
       if (known.some(prefix=>e.message.startsWith(prefix))) return {error:e.message};
       if (['checkKey','saveKey','clearKey'].includes(action)) return {error:'Проверьте значения полей, права на каталог и исходный api-master.key.'};

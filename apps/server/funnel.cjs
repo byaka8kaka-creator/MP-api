@@ -45,7 +45,7 @@ async function importFunnel(pool, file, generated) {
     checksum:createHash('sha256').update(bytes).digest('hex')});
 }
 
-async function persist(pool,{source,generated,rows,filename,checksum}) {
+async function persist(pool,{source,generated,rows,filename,checksum},beforeCommit) {
   const db = await pool.connect();
   try {
     await db.query('BEGIN');
@@ -66,6 +66,7 @@ async function persist(pool,{source,generated,rows,filename,checksum}) {
       AS r(day date,nm_id bigint,sku text,title text,brand text,metrics jsonb)
       ON CONFLICT DO NOTHING`, [JSON.stringify(rows), generated, result.rows[0].id]);
     if (added.rowCount !== rows.length) throw new Error('Есть строки с тем же временем в другой книге. Импорт отменён, сверьте версии.');
+    if (beforeCommit) await beforeCommit(db,added.rowCount);
     await db.query('COMMIT');
     return { versions: added.rowCount };
   } catch (error) {

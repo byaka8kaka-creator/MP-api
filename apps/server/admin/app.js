@@ -1,5 +1,5 @@
 const $ = selector => document.querySelector(selector);
-const pages = ['Состояние сервера','Пользователи','Устройства','Доступ по сети','Журнал доступа','Загрузки WB','Подключения API','Шаблоны запросов'];
+const pages = ['Состояние сервера','Пользователи','Устройства','Доступ по сети','Журнал доступа','Загрузки WB','Подключения API','Шаблоны запросов','Журнал API'];
 const labels = {
   pending:'Заявка', approved:'Доступ разрешён', revoked:'Доступ отозван', denied:'Вход отклонён',
   device_approved:'Устройство подтверждено', device_revoked:'Отзыв или отказ',
@@ -41,7 +41,13 @@ async function run(action='overview',data={}) {
     notice('');
     if (action!=='overview') {
       const result = await window.panel.invoke(action,data);
-      if (result.error) return notice(result.error,true);
+      if (result.error) {
+        if (action==='execute') {
+          const updated=await window.panel.invoke('overview');
+          if (updated.result) state=updated.result;
+        }
+        return notice(result.error,true);
+      }
       $('dialog').close();
       $('dialog').replaceChildren();
       notice(typeof result.result==='string'?result.result:action==='network'?'Настройки сохранены. Через 5 секунд обновите страницу и проверьте состояние HTTPS.':'Изменения сохранены.');
@@ -229,6 +235,59 @@ function connections() {
   }
   return result;
 }
+window.panel.progress(message=>{
+  const label=$('#requestProgress');
+  if (label) label.textContent=message;
+});
+function launch(t) {
+  const values=el('textarea');
+  values.rows=6;
+  values.value=t.example;
+  const deps=el('textarea');
+  deps.rows=4;
+  deps.value=JSON.stringify(Object.fromEntries(t.dependencies.map(id=>[id,{}])),null,2);
+  const mode=el('select');
+  mode.add(new Option('Тест первой страницы без записи','test'));
+  mode.add(new Option('Полная загрузка WB в аналитику','save'));
+  const label=el('p');
+  label.id='requestProgress';
+  const stop=button('Остановить',async()=>{
+    stop.disabled=true;
+    await window.panel.invoke('stop');
+  },'danger');
+  stop.hidden=true;
+  const connection=state.catalog.configs.find(c=>c.id===t.connection);
+  ask('Запуск · '+t.name,[
+    el('p',t.method+' '+connection.endpoints.find(e=>e.id===t.endpoint).url.replace(/\/$/,'')+t.path),
+    el('label','Режим',mode),
+    el('label','Параметры запроса (JSON)',values),
+    el('small','Заполните обязательные поля вместо null. Даты в формате ГГГГ-ММ-ДД. Относительные даты рассчитываются по времени сервера.'),
+    t.dependencies.length?el('label','Параметры справочников по ID (JSON)',deps):null,
+    el('p','Рабочая среда. Даже при тесте справочники загружаются полностью. Не закрывайте панель до завершения.'),
+    label,stop
+  ],'Запустить',async()=>{
+    const preview=mode.value==='test';
+    stop.hidden=false;
+    stop.disabled=false;
+    label.textContent='Подготовка…';
+    mode.disabled=values.disabled=deps.disabled=true;
+    try {
+      await run('execute',{id:t.id,origin:t.origin,revision:t.revision,preview,params:values.value,dependencies:deps.value});
+    } finally {
+      mode.disabled=values.disabled=deps.disabled=false;
+      stop.hidden=true;
+      label.textContent='';
+    }
+  });
+}
+function apiLog() {
+  return el('section',el('h2','Последние 100 запусков'),
+    grid(['Начало','Шаблон','Запросов','Последний HTTP','Результат'],state.runs.map(r=>[
+      time(r.started),el('div',r.template,el('small',r.preview?'Тест':'Загрузка')),r.requests,r.status,
+      el('div',r.message,r.finished?el('small',time(r.finished)):null)
+    ])));
+}
+
 function templates() {
   const {configs,templates,keys}=state.catalog;
   const search=el('input');
@@ -250,7 +309,7 @@ function templates() {
               t.period?.daysPerRequest?el('p','Дней на запрос · '+t.period.daysPerRequest):null)),
           el('div',t.method+' '+t.path,el('small',t.dependencies.length?'Зависит от '+t.dependencies.join(', '):'')),
           el('div',t.endpoint,el('small',t.profile??'Без профиля')),
-          el('div',t.published?'Опубликован на ПК':'Черновик',el('small',!t.profile?'':ready?'Ключ записан':'Нет ключа'))];
+          el('div',t.published?'Опубликован на ПК':'Черновик',el('small',!t.profile?'':ready?'Ключ записан':'Нет ключа'),button('Запуск',()=>launch(t)))];
       }))));
     }
     if (!list.childElementCount) list.append(el('p','Шаблоны не найдены.'));
@@ -269,7 +328,7 @@ function draw() {
     return;
   }
   $('nav').replaceChildren(...pages.map((title,i)=>button(title,()=>{page=i;notice('');draw();},page===i?'selected':'')));
-  const render = [status,users,devices,settings,log,reports,connections,templates][page];
+  const render = [status,users,devices,settings,log,reports,connections,templates,apiLog][page];
   $('#view').replaceChildren(...[render()].flat());
 }
 $('#refresh').onclick=()=>run();

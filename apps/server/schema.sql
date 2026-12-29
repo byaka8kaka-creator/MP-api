@@ -67,4 +67,10 @@ CREATE TABLE IF NOT EXISTS mp.credentials (
   sealed bytea NOT NULL, changed_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY(connection_id,endpoint,profile)
 );
+CREATE TABLE IF NOT EXISTS mp.api_runs (
+ id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ started timestamptz NOT NULL DEFAULT now(), finished timestamptz,
+ template text NOT NULL, preview boolean NOT NULL, requests integer NOT NULL DEFAULT 0,
+ status integer, message text NOT NULL
+);
 COMMIT;

@@ -222,3 +222,79 @@ test('server catalog, repeat import, key isolation and endpoint conflicts',{skip
   await api.credential(pool,dir,'clearKey',data);
   assert.equal((await api.catalog(pool)).keys.length,0);
 });
+
+test('API adapters use the same price and warehouse keys as spreadsheets',()=>{
+  const {normalize,destination}=require('./execute.cjs');
+  const template={response:{columns:[]}};
+  const stock={nmId:42,chrtId:70,warehouseId:-30,warehouseName:'Склад',quantity:0};
+  assert.equal(normalize('fbs',[stock],template)[0].payload['Количество'],0);
+  assert.equal(normalize('wb',[{...stock,inWayToClient:2,inWayFromClient:0}],template)[0].dimensions,'[70,-30,null]');
+  assert.equal(normalize('prices',[{nmID:42,vendorCode:'5655555у',sizes:[{sizeID:1,discountedPrice:49}]}],template)[0].payload.size.discountedPrice,49);
+  assert.throws(()=>destination(new URL('https://example.org'),'GET'));
+  assert.throws(()=>destination(new URL('https://advert-api.wildberries.ru/adv/v1/start'),'POST'));
+});
+
+test('server executes daily pages and dependent ad requests with no partial writes',{skip:!dbName},async t=>{
+  const api=require('./catalog.cjs');
+  const {execute}=require('./execute.cjs');
+  const pool=new Pool({database:dbName});
+  t.after(()=>pool.end());
+  const dir=await fs.mkdtemp(require('node:path').join(require('node:os').tmpdir(),'mp-run-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const config=desktopPackage();
+  config.origin='office06';
+  config.connections[0].endpoints.push({id:'adv',name:'Реклама',url:'https://advert-api.wildberries.ru'});
+  const base={connectionId:'wildberries',published:true,method:'GET',endpointId:'adv',response:{rows:'rows'}};
+  config.templates=[
+    {...base,id:'count',name:'Список',path:'/adv/v1/promotion/count',response:{rows:'adverts'}},
+    {...base,id:'ads',name:'Статистика',path:'/api/advert/v4/fullstats',parameters:[
+      {name:'advertIds',where:'query',encoding:'csv',type:'array',items:{type:'integer'},batchSize:2,
+        reference:{mode:'all',refresh:'run',templateId:'count',filter:{path:'status',values:[9]},expand:'advert_list',path:'advertId'}}]},
+    {...base,id:'daily',name:'Воронка',method:'POST',endpointId:'analytics',path:'/api/analytics/v3/sales-funnel/products',
+      response:{rows:'data.products'},parameters:[
+        {name:'dateFrom',type:'date',where:'body',key:'selectedPeriod.start',required:true},
+        {name:'dateTo',type:'date',where:'body',key:'selectedPeriod.end',required:true},
+        {name:'limit',type:'integer',where:'body',default:1}],
+      pagination:{type:'offset',target:'body',parameter:'offset',initial:0,sizeParameter:'limit',end:'short'},
+      period:{from:'dateFrom',to:'dateTo',daysPerRequest:1}}
+  ];
+  const pack=api.unpack(JSON.stringify(config));
+  await api.commit(pool,pack,await api.plan(pool,pack));
+  for (const ep of ['analytics','adv']) await api.credential(pool,dir,'saveKey',{ids:['wildberries',ep,'default'],values:['test-token']});
+  const input={id:'daily',revision:1,origin:config.origin,preview:true,params:'{"dateFrom":"2026-10-01","dateTo":"2026-10-02"}'};
+  const calls=[];
+  const fetcher=async(url,opts)=>{
+    assert.equal(opts.headers.get('authorization'),'test-token');
+    assert.equal(opts.redirect,'manual');
+    const {selectedPeriod:period,offset}=JSON.parse(opts.body);
+    assert.equal(period.start,period.end);
+    calls.push([period.start,offset]);
+    return Response.json({data:{products:offset?[]:[{product:{nmId:885,vendorCode:'5657777'},
+      statistic:{selected:{period,orderCount:1,buyoutCount:0,cancelCount:0}}}]}});
+  };
+  const total=async()=>Number((await pool.query('SELECT count(*) FROM mp.imports')).rows[0].count);
+  const initial=await total();
+  await execute(pool,dir,input,{fetcher});
+  assert.equal(calls.length,1);
+  assert.equal(await total(),initial);
+  input.preview=false;
+  await assert.rejects(execute(pool,dir,input,{fetcher:(...args)=>calls.length===2?
+    Response.json({detail:'test-token'},{status:401}):fetcher(...args)}),/401/);
+  assert.equal(await total(),initial);
+  calls.length=0;
+  await execute(pool,dir,input,{fetcher});
+  assert.deepEqual(calls,[['2026-10-01',0],['2026-10-01',1],['2026-10-02',0],['2026-10-02',1]]);
+  assert.equal(await total(),initial+1);
+  const parts=[];
+  await execute(pool,dir,{...input,id:'ads',params:'{}'},{fetcher:async url=>{
+    if(url.pathname.endsWith('count'))return Response.json({adverts:[
+      {status:9,advert_list:[1,2,2,3].map(advertId=>({advertId}))},{status:4,advert_list:[{advertId:4}]}]});
+    const ids=url.searchParams.get('advertIds');
+    parts.push(ids);
+    return Response.json({rows:ids.split(',').map(id=>({advertId:Number(id),nmId:25,date:'2026-11-02',placement:'search',
+      conversionType:'direct',currency:'RUB',views:1,clicks:0,ctr:0,cpc:0,sum:0,atbs:0,orders:0,cr:0,shks:0,sumPrice:0,canceled:0}))});
+  }});
+  assert.deepEqual(parts,['1,2','3']);
+  assert.equal(await total(),initial+2);
+  assert.doesNotMatch(JSON.stringify((await pool.query('select * from mp.api_runs')).rows),/test-token/);
+});

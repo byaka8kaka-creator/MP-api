@@ -134,11 +134,17 @@ async function catalog(db) {
     const t=parseJson(row.config);
     const connection=configs.find(c=>c.id===t.connectionId);
     const {profile}=profileFor({connection,template:t,environment:'production'});
-    return {origin:row.origin,id:t.id,period:t.period,parameters:t.parameters.map(v=>v.name),
+    const example=Object.fromEntries(t.parameters.filter(p=>p.reference?.mode!=='all' && (p.required || p.default!==undefined))
+      .map(p=>[p.name,p.default??(p.type==='date'?{daysFromRun:-1}:null)]));
+    return {example:stringify(example,null,2),origin:row.origin,id:t.id,period:t.period,parameters:t.parameters.map(v=>v.name),
       rows:t.response.rows,name:t.name,folder:t.folder,method:t.method,path:t.path,connection:t.connectionId,endpoint:t.endpointId,
       profile:profile?.id,revision:row.revision,published:t.published,
       dependencies:t.parameters.flatMap(p=>p.reference?[p.reference.templateId]:[])};
   });
   return {configs,keys,templates};
 }
-module.exports={catalog,credential,unpack,preset,plan,commit};
+async function loadKey(db,folder,ids) {
+  const row=(await db.query('SELECT sealed FROM mp.credentials WHERE connection_id=$1 AND endpoint=$2 AND profile=$3',ids)).rows[0];
+  return unseal(key(folder),ids,row.sealed);
+}
+module.exports={core,loadKey,catalog,credential,unpack,preset,plan,commit};
