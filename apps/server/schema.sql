@@ -54,4 +54,17 @@ CREATE OR REPLACE VIEW mp.ad_current AS
   SELECT DISTINCT ON (day,nm_id,dimensions) * FROM mp.wb_versions
   WHERE source='ads' ORDER BY day,nm_id,dimensions,generated_at DESC;
 CREATE INDEX IF NOT EXISTS wb_import ON mp.wb_versions(import_id);
+CREATE TABLE IF NOT EXISTS mp.connections (
+  id text PRIMARY KEY, config jsonb NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mp.templates (
+  origin text NOT NULL, id text NOT NULL, connection_id text NOT NULL REFERENCES mp.connections,
+  config text NOT NULL, revision integer NOT NULL DEFAULT 1,
+  updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(origin,id)
+);
+CREATE TABLE IF NOT EXISTS mp.credentials (
+  connection_id text REFERENCES mp.connections, endpoint text, profile text,
+  sealed bytea NOT NULL, changed_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY(connection_id,endpoint,profile)
+);
 COMMIT;

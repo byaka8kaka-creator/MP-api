@@ -1,0 +1,144 @@
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const core = path.join(__dirname,fs.existsSync(path.join(__dirname,'src/core'))?'src/core':'../../src/core');
+const {readConfig}=require(path.join(core,'config-package.cjs'));
+const {stringify,parseJson}=require(path.join(core,'json.cjs'));
+const {validateConnection,profileFor}=require(path.join(core,'model.cjs'));
+const {connections}=require(path.join(core,'presets.cjs'));
+const {isDeepStrictEqual:equal}=require('node:util');
+
+function preset(id) {
+  const value=validateConnection(connections.find(c=>c.id===id));
+  return {origin:'preset',connections:new Map([[id,value]]),templates:new Map()};
+}
+function unpack(raw) {
+  const pack=readConfig(raw.replace(/^\uFEFF/,''));
+  if (!pack.connections.size) throw Error('Нет подключений.');
+  return pack;
+}
+function merge(old,next) {
+  if (!old) return next;
+  // Never redirect existing credentials to a changed address or authentication scheme.
+  if (old.account!==next.account || old.policyId!==next.policyId || !equal(old.limits,next.limits))
+    throw Error('Конфликт настроек кабинета или лимитов.');
+  const result={...old};
+  for (const field of ['profiles','endpoints']) {
+    const items=new Map(old[field].map(v=>[v.id,v]));
+    for (const item of next[field]) {
+      const current=items.get(item.id);
+      if (current && !equal({...current,name:item.name},item))
+        throw Error('Конфликт адреса API или профиля авторизации.');
+      if (!current) items.set(item.id,item);
+    }
+    result[field]=[...items.values()];
+  }
+  return result;
+}
+async function plan(db,pack) {
+  const existing=(await db.query('SELECT config FROM mp.connections')).rows.map(r=>r.config);
+  const changes=[],templates=[],summary=[];
+  for (const c of pack.connections.values()) {
+    const old=existing.find(v=>v.id===c.id);
+    if (!old && existing.some(v=>v.account===c.account && v.name.toLowerCase()===c.name.toLowerCase()))
+      throw Error('Конфликт идентификаторов одноимённого подключения. Проверьте источник.');
+    if (c.endpoints.some(e=>!e.url.startsWith('https://'))) throw Error('Конфликт адреса API. Требуется HTTPS.');
+    const config=merge(old,c);
+    if (!equal(old,config)) changes.push(config);
+    summary.push(c.name+' · '+c.account+' · '+c.endpoints.map(e=>e.url).join(', '));
+    if (!old) existing.push(c);
+  }
+  const known=new Map((await db.query('SELECT id,config,connection_id FROM mp.templates WHERE origin=$1',[pack.origin])).rows.map(r=>[r.id,r]));
+  let updated=0;
+  for (const t of pack.templates.values()) {
+    const prev=known.get(t.id);
+    if (prev?.connection_id && prev.connection_id!==t.connectionId) throw Error('Конфликт привязки шаблона.');
+    const json=stringify(t);
+    if (prev?.config===json) continue;
+    if (prev) updated++;
+    templates.push([pack.origin,t.id,t.connectionId,json]);
+    summary.push((prev?'Обновить':'Добавить')+' · '+t.name+' · '+t.method+' '+t.path);
+  }
+  const counts='Подключений с изменениями '+changes.length+' · Новых шаблонов '+(templates.length-updated)+
+    ' · Обновлений '+updated+' · Без изменений '+(pack.templates.size-templates.length);
+  return {changes,templates,counts,summary};
+}
+async function commit(pool,pack,preview) {
+  const db=await pool.connect();
+  try {
+    await db.query('BEGIN');
+    await db.query('LOCK TABLE mp.connections,mp.templates IN SHARE ROW EXCLUSIVE MODE');
+    const current=await plan(db,pack);
+    if (!equal(current,preview)) throw Error('Обновите список и повторите импорт.');
+    for (const c of current.changes) await db.query(`INSERT INTO mp.connections VALUES ($1,$2)
+      ON CONFLICT(id) DO UPDATE SET config=excluded.config`,[c.id,c]);
+    for (const args of current.templates) await db.query(`INSERT INTO mp.templates(origin,id,connection_id,config)
+      VALUES ($1,$2,$3,$4) ON CONFLICT(origin,id) DO UPDATE SET config=excluded.config,
+      revision=mp.templates.revision+1,updated_at=now()`,args);
+    await db.query('COMMIT');
+    return current.counts;
+  } catch(e) { await db.query('ROLLBACK'); throw e; }
+  finally { db.release(); }
+}
+
+function key(folder,create=false) {
+  const file=path.join(folder,'api-master.key');
+  if (create && !fs.existsSync(file)) fs.writeFileSync(file,crypto.randomBytes(32),{flag:'wx',mode:0o600});
+  const bytes=fs.readFileSync(file);
+  if (bytes.length!==32) throw Error('Проверьте файл api-master.key.');
+  return bytes;
+}
+function seal(secret,ids,values) {
+  const nonce=crypto.randomBytes(12);
+  const cipher=crypto.createCipheriv('aes-256-gcm',secret,nonce);
+  cipher.setAAD(Buffer.from(JSON.stringify(ids)));
+  const body=Buffer.concat([cipher.update(JSON.stringify(values),'utf8'),cipher.final()]);
+  return Buffer.concat([nonce,cipher.getAuthTag(),body]);
+}
+function unseal(secret,ids,data) {
+  const cipher=crypto.createDecipheriv('aes-256-gcm',secret,data.subarray(0,12));
+  cipher.setAAD(Buffer.from(JSON.stringify(ids)));
+  cipher.setAuthTag(data.subarray(12,28));
+  return JSON.parse(Buffer.concat([cipher.update(data.subarray(28)),cipher.final()]).toString());
+}
+async function credential(db,folder,action,{ids,values}) {
+  if (!Array.isArray(ids)||ids.length!==3||!ids.every(v=>typeof v==='string')) throw Error();
+  const [id,endpoint,profile]=ids;
+  const config=(await db.query('SELECT config FROM mp.connections WHERE id=$1',[id])).rows[0]?.config;
+  const fields=config?.profiles.find(p=>p.id===profile)?.headers;
+  if (!fields?.length || !config.endpoints.some(e=>e.id===endpoint)) throw Error();
+  const where=' WHERE connection_id=$1 AND endpoint=$2 AND profile=$3';
+  if (action==='clearKey') {
+    await db.query('DELETE FROM mp.credentials'+where,ids);
+    return 'Ключ удалён с сервера. Для отзыва обратитесь к маркетплейсу.';
+  }
+  if (action==='checkKey') {
+    const row=(await db.query('SELECT sealed FROM mp.credentials'+where,ids)).rows[0];
+    unseal(key(folder),ids,row.sealed);
+    return 'Ключ расшифрован. Запрос к API не выполнялся.';
+  }
+  if (action!=='saveKey'||!Array.isArray(values)||values.length!==fields.length||
+      !values.every(v=>typeof v==='string' && /^[\x21-\x7e]{1,8192}$/.test(v))) throw Error('Проверьте поля авторизации. Уберите пробелы и переносы строк.');
+  const first=(await db.query('SELECT * FROM mp.credentials LIMIT 1')).rows[0];
+  const secret=key(folder,!first);
+  if (first) unseal(secret,[first.connection_id,first.endpoint,first.profile],first.sealed);
+  const sealed=seal(secret,ids,Object.fromEntries(fields.map((f,i)=>[f.key,values[i]])));
+  await db.query(`INSERT INTO mp.credentials(connection_id,endpoint,profile,sealed) VALUES ($1,$2,$3,$4)
+    ON CONFLICT(connection_id,endpoint,profile) DO UPDATE SET sealed=excluded.sealed,changed_at=now()`,[...ids,sealed]);
+  return 'Ключ сохранён для рабочего адреса API.';
+}
+async function catalog(db) {
+  const configs=(await db.query('SELECT config FROM mp.connections ORDER BY id')).rows.map(r=>r.config);
+  const keys=(await db.query('SELECT connection_id,endpoint,profile,changed_at FROM mp.credentials')).rows;
+  const templates=(await db.query('SELECT origin,config,revision FROM mp.templates ORDER BY connection_id,id')).rows.map(row=>{
+    const t=parseJson(row.config);
+    const connection=configs.find(c=>c.id===t.connectionId);
+    const {profile}=profileFor({connection,template:t,environment:'production'});
+    return {origin:row.origin,id:t.id,period:t.period,parameters:t.parameters.map(v=>v.name),
+      rows:t.response.rows,name:t.name,folder:t.folder,method:t.method,path:t.path,connection:t.connectionId,endpoint:t.endpointId,
+      profile:profile?.id,revision:row.revision,published:t.published,
+      dependencies:t.parameters.flatMap(p=>p.reference?[p.reference.templateId]:[])};
+  });
+  return {configs,keys,templates};
+}
+module.exports={catalog,credential,unpack,preset,plan,commit};

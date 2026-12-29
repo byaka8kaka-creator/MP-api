@@ -1,5 +1,5 @@
 const $ = selector => document.querySelector(selector);
-const pages = ['Состояние сервера','Пользователи','Устройства','Доступ по сети','Журнал доступа','Загрузки WB'];
+const pages = ['Состояние сервера','Пользователи','Устройства','Доступ по сети','Журнал доступа','Загрузки WB','Подключения API','Шаблоны запросов'];
 const labels = {
   pending:'Заявка', approved:'Доступ разрешён', revoked:'Доступ отозван', denied:'Вход отклонён',
   device_approved:'Устройство подтверждено', device_revoked:'Отзыв или отказ',
@@ -44,7 +44,7 @@ async function run(action='overview',data={}) {
       if (result.error) return notice(result.error,true);
       $('dialog').close();
       $('dialog').replaceChildren();
-      notice(action==='report'?result.result:action==='network'?'Настройки сохранены. Через 5 секунд обновите страницу и проверьте состояние HTTPS.':'Изменения сохранены.');
+      notice(typeof result.result==='string'?result.result:action==='network'?'Настройки сохранены. Через 5 секунд обновите страницу и проверьте состояние HTTPS.':'Изменения сохранены.');
     }
     const result = await window.panel.invoke('overview');
     if (result.error) throw new Error(result.error);
@@ -188,6 +188,77 @@ function reports() {
     el('section',el('h2','Последние 100 импортов'),grid(['Источник','Файл','Сформирован','Загружен','Строк'],
     state.history.map(r=>[sources[r.source],r.filename,time(r.generated_at),time(r.received_at),r.row_count])))];
 }
+function connections() {
+  const {configs,keys}=state.catalog;
+  const add=button('Новое подключение',()=>{
+    const select=el('select');
+    for (const [k,v] of Object.entries({wildberries:'Wildberries',ozon:'Ozon Seller','yandex-market':'Яндекс Маркет'}))
+      select.add(new Option(v,k));
+    ask('Добавить стандартные адреса',el('label','Маркетплейс',select),'Проверить',()=>run('preset',{id:select.value}));
+  });
+  const result=[el('section',el('h2','Рабочие подключения'),
+    el('p','Для переноса существующих настроек сразу выберите пакет. Проверьте адреса перед вводом ключа. Запросы к площадкам пока не выполняются.'),
+    styled('div','row',add,button('Импорт пакета JSON',()=>run('importConfig'),'primary')))];
+  for (const c of configs) {
+    const rows=[];
+    for (const ep of c.endpoints) for (const p of c.profiles.filter(p=>p.headers.length)) {
+      const ids=[c.id,ep.id,p.id];
+      const saved=keys.find(k=>k.connection_id===c.id && k.endpoint===ep.id && k.profile===p.id);
+      const edit=()=>{
+        const fields=p.headers.map(h=>{
+          const input=el('input');
+          Object.assign(input,{type:'password',required:true,autocomplete:'new-password',maxLength:8192});
+          return input;
+        });
+        ask(saved?'Заменить ключ?':'Авторизация',[
+          el('p',c.name+' · '+p.name),el('code',ep.url),
+          ...fields.map((input,i)=>el('label',p.headers[i].name,input,
+            el('small',p.headers[i].prefix?'Без префикса '+p.headers[i].prefix:'')))],
+          'Сохранить',async()=>{
+            const values=fields.map(input=>input.value);
+            fields.forEach(input=>input.value='');
+            await run('saveKey',{ids,values});
+          });
+      };
+      rows.push([el('div',ep.name,el('small',ep.url)),p.name,saved?time(saved.changed_at):'Нет ключа',
+        el('div',button(saved?'Заменить':'Ввести ключ',edit),saved?button('Проверить хранение',()=>run('checkKey',{ids})):null,
+          saved?button('Удалить',()=>ask('Удалить ключ?',el('p',ep.url+' · '+p.name),'Удалить',()=>run('clearKey',{ids}),true)):null)]);
+    }
+    result.push(el('section',el('h2',c.name+' · '+c.account),
+      rows.length?grid(['Адрес','Профиль','Сохранён','Действия'],rows):el('p',c.endpoints.map(e=>e.url).join(', '))));
+  }
+  return result;
+}
+function templates() {
+  const {configs,templates,keys}=state.catalog;
+  const search=el('input');
+  search.placeholder='Найти по названию, папке или пути';
+  const list=el('div');
+  search.oninput=()=>{
+    list.replaceChildren();
+    for (const c of configs) {
+      const items=templates.filter(t=>t.connection===c.id &&
+        [t.folder,t.name,t.path].join(' ').toLowerCase().includes(search.value.toLowerCase()));
+      if (!items.length) continue;
+      items.sort((a,b)=>(a.folder+a.name).localeCompare(b.folder+b.name,'ru'));
+      list.append(el('section',el('h2',c.name),grid(['Шаблон','Запрос','Профиль','Состояние'],items.map(t=>{
+        const ready=keys.some(k=>k.connection_id===c.id && k.endpoint===t.endpoint && k.profile===t.profile);
+        return [el('div',el('small',t.folder),t.name,el('small','Редакция '+t.revision),
+            el('details',el('summary','Состав'),el('p','Источник '+t.origin),el('p','ID '+t.id),
+              el('p','Параметры · '+(t.parameters.join(', ')||'нет')),
+              el('p','Путь к строкам · '+(t.rows||'корень')),
+              t.period?.daysPerRequest?el('p','Дней на запрос · '+t.period.daysPerRequest):null)),
+          el('div',t.method+' '+t.path,el('small',t.dependencies.length?'Зависит от '+t.dependencies.join(', '):'')),
+          el('div',t.endpoint,el('small',t.profile??'Без профиля')),
+          el('div',t.published?'Опубликован на ПК':'Черновик',el('small',!t.profile?'':ready?'Ключ записан':'Нет ключа'))];
+      }))));
+    }
+    if (!list.childElementCount) list.append(el('p','Шаблоны не найдены.'));
+  };
+  search.oninput();
+  return [el('section',button('Импорт пакета JSON',()=>run('importConfig'),'primary'),el('label','Поиск',search)),list];
+}
+
 function draw() {
   $('h1').textContent=pages[page];
   if (!state.info.ready) {
@@ -198,7 +269,7 @@ function draw() {
     return;
   }
   $('nav').replaceChildren(...pages.map((title,i)=>button(title,()=>{page=i;notice('');draw();},page===i?'selected':'')));
-  const render = [status,users,devices,settings,log,reports][page];
+  const render = [status,users,devices,settings,log,reports,connections,templates][page];
   $('#view').replaceChildren(...[render()].flat());
 }
 $('#refresh').onclick=()=>run();

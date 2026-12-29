@@ -29,6 +29,27 @@ async function open() {
   ipcMain.handle('admin',async (event,action,data)=>{
     if (event.sender!==win.webContents || event.senderFrame!==win.webContents.mainFrame || event.senderFrame.url!==url) return {error:'Доступ закрыт.'};
     try {
+      if (['checkKey','saveKey','clearKey'].includes(action)) {
+        return {result:await require('../catalog.cjs').credential(pool,path.dirname(adminFile),action,data)};
+      }
+      if (action==='importConfig'||action==='preset') {
+        const api=require('../catalog.cjs');
+        let pack;
+        if (action==='preset') pack=api.preset(data.id);
+        else {
+          const {filePaths}=await dialog.showOpenDialog(win,{properties:['openFile'],filters:[{name:'MP API',extensions:['json']}]});
+          if (!filePaths.length) return {result:'Импорт отменён.'};
+          if (fs.statSync(filePaths[0]).size>16*1024*1024) return {error:'Максимальный размер пакета 16 МБ.'};
+          pack=api.unpack(fs.readFileSync(filePaths[0],'utf8'));
+        }
+        const preview=await api.plan(pool,pack);
+        if (!preview.changes.length && !preview.templates.length) return {result:preview.counts};
+        const confirmation=await dialog.showMessageBox(win,{type:'question',message:preview.counts,
+          detail:['Только подключения и шаблоны. Изменённые версии заменят прежние. Задания не запускаются.',
+            ...preview.summary.slice(0,10),preview.summary.length>10?'Ещё '+(preview.summary.length-10)+' записей':''].join('\n'),
+          buttons:['Отмена','Применить'],defaultId:0,cancelId:0});
+        return {result:confirmation.response?await api.commit(pool,pack,preview):'Импорт отменён.'};
+      }
       if (action==='coverage') return {result:await require('../reports.cjs').coverage(pool)};
       if (action==='chooseReport') {
         const {filePaths}=await dialog.showOpenDialog(win,{properties:['openFile'],filters:[{name:'WB',extensions:['xlsx']}]});
@@ -56,6 +77,8 @@ async function open() {
     } catch (e) {
       const known = ['Создайте роль','Проверьте','Адрес отсутствует','Укажите локальный','Разрешены только','Обновите список','Логин —','Пользователь не найден'];
       if (known.some(prefix=>e.message.startsWith(prefix))) return {error:e.message};
+      if (['checkKey','saveKey','clearKey'].includes(action)) return {error:'Проверьте значения полей, права на каталог и исходный api-master.key.'};
+      if (['importConfig','preset'].includes(action)) return {error:/^(Конфликт|Нет подключений)/.test(e.message)?e.message:'Проверьте пакет MP API, зависимости шаблонов и версию базы.'};
       if (action==='report') return {error:/^(Строка |Заголовки |Укажите |Нет строк|Есть строки|Нужен |Выберите )/.test(e.message)?e.message:'Не удалось загрузить XLSX. Проверьте формат исходного файла и схему базы.'};
       if (e.code==='23505') return {error:'Такой логин уже есть.'};
       return {error:'Проверьте PostgreSQL, права администратора и схему базы. Код '+(e.code ?? 'DB')};

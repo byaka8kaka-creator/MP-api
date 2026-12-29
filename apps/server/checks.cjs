@@ -171,3 +171,54 @@ test('standalone CLI needs no PATH or database for self-test', async () => {
     assert.ok((await fs.readFile(path.join(__dirname,file),'utf8')).includes(exe));
   }
 });
+
+function desktopPackage() {
+  const {connections,templates}=require('../../src/core/presets.cjs');
+  const source=templates.find(t=>t.id==='wb-orders');
+  const child={...source,id:'dependent',parameters:[...source.parameters,
+    {name:'parentId',type:'integer',where:'query',reference:{templateId:source.id,path:'id',mode:'one'}}]};
+  return {format:'mp-api-config',version:2,origin:'office',connections:[connections[0]],templates:[child,source]};
+}
+
+test('desktop package validates and orders request dependencies',()=>{
+  const {unpack}=require('./catalog.cjs');
+  const doc=desktopPackage();
+  assert.deepEqual([...unpack(JSON.stringify(doc)).templates.keys()],['wb-orders','dependent']);
+  doc.templates.pop();
+  assert.throws(()=>unpack(JSON.stringify(doc)));
+});
+
+test('server catalog, repeat import, key isolation and endpoint conflicts',{skip:!dbName},async t=>{
+  const api=require('./catalog.cjs');
+  const pool=new Pool({database:dbName});
+  t.after(()=>pool.end());
+  const dir=await fs.mkdtemp(require('node:path').join(require('node:os').tmpdir(),'mp-keys-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const save=async pack=>api.commit(pool,pack,await api.plan(pool,pack));
+  const doc=desktopPackage();
+  const pack=api.unpack(JSON.stringify(doc));
+  await save(api.preset('wildberries'));
+  await save(pack);
+  await save(pack);
+  const data={ids:['wildberries','marketplace','default'],values:['example-private-value']};
+  await api.credential(pool,dir,'saveKey',data);
+  await api.credential(pool,dir,'checkKey',data);
+  const view=await api.catalog(pool);
+  assert.equal(view.configs.length,1);
+  assert.equal(view.templates.length,2);
+  assert.equal(view.templates[0].revision,1);
+  assert.equal(view.keys.length,1);
+  assert.ok(!JSON.stringify(view).includes(data.values[0]));
+  const sealed=(await pool.query('SELECT sealed FROM mp.credentials')).rows[0].sealed;
+  assert.ok(!sealed.includes(data.values[0]));
+  doc.templates[0].name='Changed';
+  await save(api.unpack(JSON.stringify(doc)));
+  assert.equal((await api.catalog(pool)).templates.find(v=>v.name==='Changed').revision,2);
+  pack.connections.get('wildberries').endpoints[0].url='https://invalid.example/';
+  await assert.rejects(save(pack),/Конфликт/);
+  await api.credential(pool,dir,'checkKey',data);
+  await fs.rename(dir+'/api-master.key',dir+'/saved');
+  await assert.rejects(api.credential(pool,dir,'saveKey',data));
+  await api.credential(pool,dir,'clearKey',data);
+  assert.equal((await api.catalog(pool)).keys.length,0);
+});
