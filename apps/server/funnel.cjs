@@ -41,18 +41,27 @@ async function importFunnel(pool, file, generated) {
   await book.xlsx.load(bytes);
   if (book.worksheets.length !== 1) throw new Error('Ожидается исходная книга с одним листом.');
   const rows = parseRows(book.worksheets[0]);
+  return persist(pool,{source:'funnel',generated,rows,filename:require('node:path').basename(file),
+    checksum:createHash('sha256').update(bytes).digest('hex')});
+}
+
+async function persist(pool,{source,generated,rows,filename,checksum}) {
   const db = await pool.connect();
   try {
     await db.query('BEGIN');
     await db.query('LOCK TABLE mp.imports IN SHARE ROW EXCLUSIVE MODE');
-    const result = await db.query(`INSERT INTO mp.imports(generated_at,checksum,row_count)
-      VALUES ($1,$2,$3) ON CONFLICT DO NOTHING RETURNING id`,
-      [generated, createHash('sha256').update(bytes).digest('hex'), rows.length]);
+    const result = await db.query(`INSERT INTO mp.imports(generated_at,checksum,row_count,source,filename)
+      VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING id`,
+      [generated,checksum,rows.length,source,filename]);
     if (!result.rowCount) {
       await db.query('ROLLBACK');
       return { duplicate: true };
     }
-    const added = await db.query(`INSERT INTO mp.funnel_versions(day,nm_id,generated_at,import_id,sku,title,brand,metrics)
+    const added = source!=='funnel' ? await db.query(`INSERT INTO mp.wb_versions
+      (source,day,nm_id,dimensions,generated_at,import_id,payload)
+      SELECT $4,coalesce(day,($2::timestamptz AT TIME ZONE 'Europe/Moscow')::date),nm_id,dimensions,$2,$3,payload
+      FROM jsonb_to_recordset($1) AS r(day date,nm_id bigint,dimensions text,payload jsonb)
+      ON CONFLICT DO NOTHING`,[JSON.stringify(rows),generated,result.rows[0].id,source]) : await db.query(`INSERT INTO mp.funnel_versions(day,nm_id,generated_at,import_id,sku,title,brand,metrics)
       SELECT day,nm_id,$2,$3,sku,title,brand,metrics FROM jsonb_to_recordset($1)
       AS r(day date,nm_id bigint,sku text,title text,brand text,metrics jsonb)
       ON CONFLICT DO NOTHING`, [JSON.stringify(rows), generated, result.rows[0].id]);
@@ -77,4 +86,4 @@ async function summary(db) {
     LEFT JOIN days ON days.day=d::date ORDER BY d DESC`);
   return rows;
 }
-module.exports = { parseRows, importFunnel, summary };
+module.exports = { parseRows, importFunnel, summary, persist };

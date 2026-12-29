@@ -25,14 +25,38 @@ async function open() {
   win.removeMenu();
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
   win.webContents.on('will-navigate',e=>e.preventDefault());
+  let picked;
   ipcMain.handle('admin',async (event,action,data)=>{
     if (event.sender!==win.webContents || event.senderFrame!==win.webContents.mainFrame || event.senderFrame.url!==url) return {error:'Доступ закрыт.'};
     try {
+      if (action==='coverage') return {result:await require('../reports.cjs').coverage(pool)};
+      if (action==='chooseReport') {
+        const {filePaths}=await dialog.showOpenDialog(win,{properties:['openFile'],filters:[{name:'WB',extensions:['xlsx']}]});
+        picked=filePaths[0];
+        if (!picked) return {};
+        const name=path.basename(picked);
+        const match=name.match(/(\d\d)\.(\d\d)\.(\d{4}) (\d\d)-(\d\d)-(\d\d)\.xlsx$/i);
+        const generated=match?match[3]+'-'+match[2]+'-'+match[1]+'T'+match.slice(4).join(':')+'+03:00':'';
+        return {result:{name,generated}};
+      }
+      if (action==='report') {
+        const file=picked;
+        picked=null;
+        if (!file) return {error:'Выберите файл заново.'};
+        const {prepare,persist}=require('../reports.cjs');
+        const report=await prepare(file,data.source,data.generated);
+        const decision=await dialog.showMessageBox(win,{type:'question',message:'Загрузить данные одного кабинета WB?',
+          detail:report.details,buttons:['Отмена','Загрузить'],defaultId:0,cancelId:0});
+        if (!decision.response) return {result:'Загрузка отменена.'};
+        const saved=await persist(pool,report);
+        return {result:saved.duplicate?'Этот файл уже загружен.':'Добавлено строк версий — '+saved.versions};
+      }
       const result = await administer(pool,runtime,action,data);
       return { result };
     } catch (e) {
       const known = ['Создайте роль','Проверьте','Адрес отсутствует','Укажите локальный','Разрешены только','Обновите список','Логин —','Пользователь не найден'];
       if (known.some(prefix=>e.message.startsWith(prefix))) return {error:e.message};
+      if (action==='report') return {error:/^(Строка |Заголовки |Укажите |Нет строк|Есть строки|Нужен |Выберите )/.test(e.message)?e.message:'Не удалось загрузить XLSX. Проверьте формат исходного файла и схему базы.'};
       if (e.code==='23505') return {error:'Такой логин уже есть.'};
       return {error:'Проверьте PostgreSQL, права администратора и схему базы. Код '+(e.code ?? 'DB')};
     }

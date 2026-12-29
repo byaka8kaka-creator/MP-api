@@ -14,5 +14,5 @@ packager({
   asar: true,
   overwrite: true,
   prune: false,
-  ignore: file => Boolean(file) && !/^\/(?:node_modules(?:\/|$)|admin(?:\/|$)|(?:server|listener|administration|funnel)\.cjs$|(?:schema|grant-runtime)\.sql$|package\.json$)/.test(file),
+  ignore: file => Boolean(file) && !/^\/(?:node_modules(?:\/|$)|admin(?:\/|$)|(?:server|listener|administration|reports|funnel)\.cjs$|(?:schema|grant-runtime)\.sql$|package\.json$)/.test(file),
 }).then(paths=>console.log(paths)).catch(e=>{ console.error(e); process.exitCode=1; });

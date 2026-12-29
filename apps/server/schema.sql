@@ -41,4 +41,17 @@ CREATE TABLE IF NOT EXISTS mp.listener (
   host inet NOT NULL, port int NOT NULL, allowed text[] NOT NULL,
   online boolean NOT NULL, seen timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE mp.imports ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'funnel';
+ALTER TABLE mp.imports ADD COLUMN IF NOT EXISTS filename text;
+CREATE TABLE IF NOT EXISTS mp.wb_versions (
+  source text NOT NULL CHECK(source IN ('ads','prices','wb','fbs')),
+  day date NOT NULL, nm_id bigint NOT NULL, dimensions text NOT NULL,
+  generated_at timestamptz NOT NULL, import_id bigint NOT NULL REFERENCES mp.imports,
+  payload jsonb NOT NULL,
+  PRIMARY KEY(source,day,nm_id,dimensions,generated_at)
+);
+CREATE OR REPLACE VIEW mp.ad_current AS
+  SELECT DISTINCT ON (day,nm_id,dimensions) * FROM mp.wb_versions
+  WHERE source='ads' ORDER BY day,nm_id,dimensions,generated_at DESC;
+CREATE INDEX IF NOT EXISTS wb_import ON mp.wb_versions(import_id);
 COMMIT;

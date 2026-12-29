@@ -1,5 +1,5 @@
 const $ = selector => document.querySelector(selector);
-const pages = ['Состояние сервера','Пользователи','Устройства','Доступ по сети','Журнал доступа'];
+const pages = ['Состояние сервера','Пользователи','Устройства','Доступ по сети','Журнал доступа','Загрузки WB'];
 const labels = {
   pending:'Заявка', approved:'Доступ разрешён', revoked:'Доступ отозван', denied:'Вход отклонён',
   device_approved:'Устройство подтверждено', device_revoked:'Отзыв или отказ',
@@ -44,7 +44,7 @@ async function run(action='overview',data={}) {
       if (result.error) return notice(result.error,true);
       $('dialog').close();
       $('dialog').replaceChildren();
-      notice(action==='network'?'Настройки сохранены. Через 5 секунд обновите страницу и проверьте состояние HTTPS.':'Изменения сохранены.');
+      notice(action==='report'?result.result:action==='network'?'Настройки сохранены. Через 5 секунд обновите страницу и проверьте состояние HTTPS.':'Изменения сохранены.');
     }
     const result = await window.panel.invoke('overview');
     if (result.error) throw new Error(result.error);
@@ -155,6 +155,39 @@ function log() {
   return el('section',el('h2','Последние 100 событий'),grid(['Время','Событие','Пользователь или сеть','Устройство','IP'],
     state.log.map(item=>[time(item.happened_at),labels[item.event]??item.event,item.login,item.name,item.ip])));
 }
+function reports() {
+  const sources={funnel:'Воронка',ads:'Реклама',prices:'Цены',wb:'Остатки WB',fbs:'Остатки FBS'};
+  const select=el('select');
+  for(const [key,name] of Object.entries(sources)) select.add(new Option(name,key));
+  const choose=button('Выбрать XLSX',async()=>{
+    if (busy) return;
+    const picked=await window.panel.invoke('chooseReport');
+    if (!picked.result) return notice(picked.error||'',true);
+    const date=el('input');
+    date.required=true;
+    date.value=picked.result.generated;
+    date.placeholder='2026-12-28T13:41:22+03:00';
+    ask('Проверка файла WB',[el('p',picked.result.name),el('label','Отчёт',select),
+      el('label','Время формирования с часовым поясом',date),
+      el('p','Время из названия файла предполагает Москву (+03:00). Проверьте его перед загрузкой. При ошибке выберите файл заново.')],
+      'Проверить',()=>run('report',{source:select.value,generated:date.value.trim()}));
+  },'primary');
+  const gaps=el('div');
+  const inspect=button('Проверить пропуски',async()=>{
+    inspect.disabled=true;
+    try {
+      const {result,error}=await window.panel.invoke('coverage');
+      gaps.replaceChildren(error?el('p',error):result.length?
+        grid(['Источник','С','По','Дней без строк'],result.map(r=>[sources[r.s],r.start,r.finish,r.days])):
+        el('p',state.history.length?'Дней без строк не обнаружено.':'Нет загрузок.'));
+    } finally { inspect.disabled=false; }
+  });
+  return [el('section',el('h2','Исходные отчёты одного кабинета'),
+    el('p','Выбирайте исходные книги с одним листом. Перед записью проверьте сводку. Цены и остатки сохраняются на момент формирования.'),styled('div','row',choose,inspect),
+    el('p','Проверка охватывает общий период от первой до последней даты данных. Для снимков используется время Москвы. Наличие строк не гарантирует полноту дня.'),gaps),
+    el('section',el('h2','Последние 100 импортов'),grid(['Источник','Файл','Сформирован','Загружен','Строк'],
+    state.history.map(r=>[sources[r.source],r.filename,time(r.generated_at),time(r.received_at),r.row_count])))];
+}
 function draw() {
   $('h1').textContent=pages[page];
   if (!state.info.ready) {
@@ -165,7 +198,7 @@ function draw() {
     return;
   }
   $('nav').replaceChildren(...pages.map((title,i)=>button(title,()=>{page=i;notice('');draw();},page===i?'selected':'')));
-  const render = [status,users,devices,settings,log][page];
+  const render = [status,users,devices,settings,log,reports][page];
   $('#view').replaceChildren(...[render()].flat());
 }
 $('#refresh').onclick=()=>run();

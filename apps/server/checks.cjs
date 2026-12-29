@@ -65,6 +65,25 @@ test('isolated PostgreSQL + TLS + desktop enrolment', { skip: !dbName }, async t
   await importFunnel(pool,file,'2026-12-24T11:00:00Z');
   await data(123,'2026-12-18').xlsx.writeFile(file);
   await importFunnel(pool,file,recent);
+  const {prepare,persist,coverage}=require('./reports.cjs');
+  const book=new Excel.Workbook();
+  const sheet=book.addWorksheet('prices');
+  sheet.addRow(['nmID','vendorCode','sizes']);
+  sheet.addRow([91,'5651111у','[{"sizeID":51,"discountedPrice":200}]']);
+  await book.xlsx.writeFile(file);
+  const snapshot=await prepare(file,'prices',recent);
+  assert.equal((await persist(pool,snapshot)).versions,1);
+  assert.ok((await persist(pool,snapshot)).duplicate);
+  await persist(pool,{...snapshot,generated:'2026-12-28T11:00:00+03:00'});
+  assert.equal((await pool.query('SELECT * FROM mp.wb_versions')).rowCount,2);
+  assert.ok((await coverage(pool)).some(g=>g.s==='funnel' && g.start==='2026-12-19'));
+  await assert.rejects(prepare(file,'fbs',recent),/Заголовки/);
+  const ad={source:'ads',generated:recent,checksum:'a',filename:'ad.xlsx',
+    rows:[{nm_id:1,day:'2026-12-18',dimensions:'[1]',payload:{orders:4}}]};
+  await persist(pool,ad);
+  await persist(pool,{...ad,generated:'2026-12-20T12:00:00Z',rows:[{...ad.rows[0],payload:{orders:1}}]});
+  await assert.rejects(persist(pool,{...ad,checksum:'b'}),/отменён/);
+  assert.deepEqual((await pool.query('SELECT payload FROM mp.ad_current')).rows,[{payload:{orders:4}}]);
   t.mock.timers.reset();
   const days = await summary(pool);
   assert.equal(days[0].buyouts,'339');

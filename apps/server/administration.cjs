@@ -14,7 +14,7 @@ async function overview(db, cfg) {
   const first = async sql => (await db.query(sql)).rows[0];
   const info = await first(`SELECT current_database() AS name,current_setting('server_version') AS version,
     pg_size_pretty(pg_database_size(current_database())) AS size,
-    to_regclass('mp.listener') IS NOT NULL AS ready`);
+    to_regclass('mp.wb_versions') IS NOT NULL AND to_regclass('mp.listener') IS NOT NULL AS ready`);
   if (!info.ready) return { info };
   const users = (await db.query('SELECT login, enabled FROM mp.users ORDER BY login')).rows;
   const devices = (await db.query(`SELECT id, login, name, host(address) AS ip, status, requested_at, last_seen
@@ -25,7 +25,9 @@ async function overview(db, cfg) {
   const listener = await first(`SELECT host(host) AS host,port,allowed,online,seen,
     seen > now() - interval '20 seconds' AS fresh FROM mp.listener`);
   const imports = await first('SELECT count(*) AS total,max(received_at) AS latest FROM mp.imports');
-  return { info, users, devices, log, listener, imports, interfaces:interfaces(), network:await network(db,cfg) };
+  const history=(await db.query(`SELECT source,filename,received_at,generated_at,row_count
+    FROM mp.imports ORDER BY id DESC LIMIT 100`)).rows;
+  return { history, info, users, devices, log, listener, imports, interfaces:interfaces(), network:await network(db,cfg) };
 }
 
 async function administer(pool,cfg,action,data={}) {
