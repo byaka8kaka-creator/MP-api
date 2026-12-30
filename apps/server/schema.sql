@@ -67,6 +67,10 @@ CREATE TABLE IF NOT EXISTS mp.credentials (
   sealed bytea NOT NULL, changed_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY(connection_id,endpoint,profile)
 );
+ALTER TABLE mp.credentials ADD COLUMN IF NOT EXISTS expires_on date;
+ALTER TABLE mp.credentials ADD COLUMN IF NOT EXISTS perpetual boolean NOT NULL DEFAULT false;
+ALTER TABLE mp.credentials ADD COLUMN IF NOT EXISTS rejected_at timestamptz;
+CREATE INDEX IF NOT EXISTS funnel_import ON mp.funnel_versions(import_id);
 CREATE TABLE IF NOT EXISTS mp.api_runs (
  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
  started timestamptz NOT NULL DEFAULT now(), finished timestamptz,

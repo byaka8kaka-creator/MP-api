@@ -21,7 +21,7 @@ function destination(url,method) {
   const kind=reports.get(url.host+url.pathname);
   demand(url.protocol==='https:' && hosts.has(url.host) &&
     (method==='GET'||(method==='POST' && ['wb','fbs','funnel'].includes(kind))),
-    'Этот адрес или метод не поддерживается для чтения в версии 0.7.');
+    'Этот адрес или метод не поддерживается для чтения в версии 0.8.');
   return kind;
 }
 
@@ -99,9 +99,10 @@ async function execute(pool,folder,input,{fetcher=globalThis.fetch,signal,progre
       demand(base.pathname==='/' && profile?.headers.length,'Проверьте базовый URL и профиль авторизации.');
       const kind=destination(new URL(t.path,base),t.method);
       if (key===id&&!preview) demand(kind,'Для этого метода доступна только проверка первой страницы.');
-      let credentials;
-      try { credentials=await loadKey(db,folder,[connection.id,endpoint.id,profile.id]); }
-      catch { throw new InputError('Проверьте ключ для '+endpoint.name+' / '+profile.name+'.'); }
+      let auth;
+      try { auth=await loadKey(db,folder,[connection.id,endpoint.id,profile.id]); }
+      catch(e) { if(e instanceof InputError) throw e; throw new InputError('Проверьте ключ для '+endpoint.name+' / '+profile.name+'.'); }
+      const {credentials}=auth;
       demand(!t.parameters.some(p=>p.reference?.mode==='all' && Object.hasOwn(values,p.name)),
         'Параметр из справочника заполняется автоматически. Удалите его из JSON.');
       const resolved=inputValues(t,values,true,day);
@@ -146,13 +147,15 @@ async function execute(pool,folder,input,{fetcher=globalThis.fetch,signal,progre
             },
             onNetworkError:(_,ms,code)=>db.query('UPDATE mp.api_attempts SET network=$3,elapsed_ms=$4 WHERE run_id=$1 AND seq=$2',[job.id,requests,code,ms]),
             onRequest:async n=>{
+              await auth.check();
               demand(requests<10000,'Превышено 10 000 запросов.');
               attemptNo=n;
               status=null;
               progress(t.name+' · запрос '+(++requests)+' · часть '+batch+' · стр. '+(page+1)+' · строк '+accumulated+' · попытка '+n);
               await db.query('UPDATE mp.api_runs SET requests=$2 WHERE id=$1',[job.id,requests]);
             },
-            onResponse:(code,_,ms)=>{
+            onResponse:async(code,_,ms)=>{
+              await auth.response(code);
               status=code;
               return db.query('UPDATE mp.api_attempts SET status=$3,elapsed_ms=$4 WHERE run_id=$1 AND seq=$2',[job.id,requests,code,ms]);
             },

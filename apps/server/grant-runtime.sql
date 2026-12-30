@@ -6,6 +6,7 @@ GRANT INSERT ON mp.access_log TO mp_runtime;
 GRANT SELECT ON mp.network TO mp_runtime;
 GRANT SELECT, INSERT, UPDATE ON mp.listener TO mp_runtime;
 GRANT SELECT ON mp.connections,mp.credentials,mp.templates,mp.jobs,mp.storage TO mp_runtime;
+GRANT UPDATE(rejected_at) ON mp.credentials TO mp_runtime;
 GRANT UPDATE(cursor_at) ON mp.jobs TO mp_runtime;
 GRANT UPDATE(heartbeat,warning,used) ON mp.storage TO mp_runtime;
 GRANT SELECT,INSERT,UPDATE ON mp.queue,mp.api_runs,mp.api_attempts TO mp_runtime;

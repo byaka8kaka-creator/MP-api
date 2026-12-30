@@ -106,7 +106,7 @@ function unseal(secret,ids,data) {
   cipher.setAuthTag(data.subarray(12,28));
   return JSON.parse(Buffer.concat([cipher.update(data.subarray(28)),cipher.final()]).toString());
 }
-async function credential(db,folder,action,{ids,values}) {
+async function credential(db,folder,action,{ids,values,expires=null,perpetual=false}) {
   if (!Array.isArray(ids)||ids.length!==3||!ids.every(v=>typeof v==='string')) throw Error();
   const [id,endpoint,profile]=ids;
   const config=(await db.query('SELECT config FROM mp.connections WHERE id=$1',[id])).rows[0]?.config;
@@ -122,19 +122,28 @@ async function credential(db,folder,action,{ids,values}) {
     unseal(key(folder),ids,row.sealed);
     return 'Ключ расшифрован. Запрос к API не выполнялся.';
   }
+  if(typeof perpetual!=='boolean'||(expires!==null&&(perpetual||typeof expires!=='string'||
+    !/^\d{4}-\d{2}-\d{2}$/.test(expires)||!Number.isFinite(Date.parse(expires))||
+    new Date(expires).toISOString().slice(0,10)!==expires))) throw Error('Проверьте срок действия ключа.');
+  if(action==='setExpiry') {
+    const updated=await db.query('UPDATE mp.credentials SET expires_on=$4, perpetual=$5'+where,[...ids,expires,perpetual]);
+    if(!updated.rowCount) throw Error('Обновите список ключей.');
+    return 'Срок действия обновлён.';
+  }
   if (action!=='saveKey'||!Array.isArray(values)||values.length!==fields.length||
       !values.every(v=>typeof v==='string' && /^[\x21-\x7e]{1,8192}$/.test(v))) throw Error('Проверьте поля авторизации. Уберите пробелы и переносы строк.');
   const first=(await db.query('SELECT * FROM mp.credentials LIMIT 1')).rows[0];
   const secret=key(folder,!first);
   if (first) unseal(secret,[first.connection_id,first.endpoint,first.profile],first.sealed);
   const sealed=seal(secret,ids,Object.fromEntries(fields.map((f,i)=>[f.key,values[i]])));
-  await db.query(`INSERT INTO mp.credentials(connection_id,endpoint,profile,sealed) VALUES ($1,$2,$3,$4)
-    ON CONFLICT(connection_id,endpoint,profile) DO UPDATE SET sealed=excluded.sealed,changed_at=now()`,[...ids,sealed]);
+  await db.query(`INSERT INTO mp.credentials(connection_id,endpoint,profile,sealed,expires_on,perpetual) VALUES ($1,$2,$3,$4,$5,$6)
+    ON CONFLICT(connection_id,endpoint,profile) DO UPDATE SET sealed=excluded.sealed,changed_at=now(),
+    expires_on=excluded.expires_on,perpetual=excluded.perpetual,rejected_at=NULL`,[...ids,sealed,expires,perpetual]);
   return 'Ключ сохранён для рабочего адреса API.';
 }
 async function catalog(db) {
   const configs=(await db.query('SELECT config FROM mp.connections ORDER BY id')).rows.map(r=>r.config);
-  const keys=(await db.query('SELECT connection_id,endpoint,profile,changed_at FROM mp.credentials')).rows;
+  const keys=await keyStatus(db);
   const templates=(await db.query('SELECT origin,config,revision FROM mp.templates ORDER BY connection_id,id')).rows.map(row=>{
     const t=parseJson(row.config);
     const connection=configs.find(c=>c.id===t.connectionId);
@@ -150,11 +159,35 @@ async function catalog(db) {
   });
   return {configs,keys,templates};
 }
-async function loadKey(db,folder,ids) {
-  const row=(await db.query('SELECT sealed FROM mp.credentials WHERE connection_id=$1 AND endpoint=$2 AND profile=$3',ids)).rows[0];
-  return unseal(key(folder),ids,row.sealed);
+const daysLeft="expires_on-(now() AT TIME ZONE 'Europe/Moscow')::date";
+async function keyStatus(db) {
+  return (await db.query(`SELECT connection_id,endpoint,profile,changed_at,perpetual,rejected_at,
+    to_char(expires_on,'YYYY-MM-DD') AS expires,${daysLeft} AS days FROM mp.credentials ORDER BY 1,2,3`)).rows;
 }
-module.exports={core,loadKey,catalog,credential,unpack,preset,plan,commit};
+const keyMatch='connection_id=$1 AND endpoint=$2 AND profile=$3';
+function checkExpiry(row) {
+  const {InputError}=require(path.join(core,'json.cjs'));
+  if(!row) throw new InputError('Ключ удалён или заменён. Проверьте подключение и повторите запуск.');
+  if(row.days<0) throw new InputError('Истёк срок действия API-ключа. Обновите его в «Подключения API».');
+}
+async function loadKey(db,folder,ids) {
+  const row=(await db.query(`SELECT sealed,changed_at::text AS stamp,${daysLeft} AS days FROM mp.credentials WHERE ${keyMatch}`,ids)).rows[0];
+  if(!row) throw Error('missing');
+  checkExpiry(row);
+  const identity=[...ids,row.stamp];
+  const current=keyMatch+' AND changed_at=$4';
+  return {
+    credentials:unseal(key(folder),ids,row.sealed),
+    async check() {
+      checkExpiry((await db.query(`SELECT ${daysLeft} AS days FROM mp.credentials WHERE ${current}`,identity)).rows[0]);
+    },
+    async response(status) {
+      if(status===401) await db.query('UPDATE mp.credentials SET rejected_at=now() WHERE '+current,identity);
+      if(status>=200&&status<300) await db.query('UPDATE mp.credentials SET rejected_at=NULL WHERE rejected_at IS NOT NULL AND '+current,identity);
+    }
+  };
+}
+module.exports={core,loadKey,catalog,credential,keyStatus,unpack,preset,plan,commit};
 
 async function revisions(db,{origin,id}) {
   const versions=(await db.query(`SELECT revision,config FROM mp.templates WHERE origin=$1 AND id=$2

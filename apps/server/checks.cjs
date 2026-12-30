@@ -381,3 +381,94 @@ test('server queue, schedule overlap, worker and temporary responses',{skip:!dbN
     await assert.rejects(read(dir,run.id,1,48));
   } finally {await stop();}
 });
+
+test('0.8 XLSX selection, recursive option and timestamps without guessing mtime',async t=>{
+  const {collect,timestamp}=require('./admin/batch.cjs');
+  const dir=await fs.mkdtemp(require('node:path').join(require('node:os').tmpdir(),'mp-select-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  await fs.mkdir(dir+'/child');
+  for(const name of ['test.xlsx','~$test.xlsx','child/report 25.11.2025 13-00-05.XLSX','skip.csv'])
+    await fs.writeFile(dir+'/'+name,'');
+  assert.equal((await collect([dir],true,false)).length,1);
+  const items=await collect([dir],true,true);
+  assert.equal(items.length,2);
+  assert.equal(items[0].generated,'');
+  assert.equal(items[1].generated,'2025-11-25T13:00:05+03:00');
+  assert.equal(timestamp('discounts.xlsx'),'');
+});
+
+test('0.8 batch import previews, detects file changes, keeps latest, skips duplicates and rolls back conflicts',{skip:!dbName},async t=>{
+  assert.match(dbName,/^mp_test_[a-z0-9_]+$/);
+  const {session}=require('./admin/batch.cjs');
+  const pool=new Pool({database:dbName});
+  t.after(()=>pool.end());
+  const dir=await fs.mkdtemp(require('node:path').join(require('node:os').tmpdir(),'mp-xlsx-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const files=Array.from({length:7},(_,i)=>({file:dir+'/'+i+'.xlsx'}));
+  const day='2024-06-01';
+  for(const [i,f] of files.entries()) await data(i,day).xlsx.writeFile(f.file);
+  await fs.copyFile(files[0].file,files[1].file);
+  await fs.writeFile(files[2].file,'not xlsx');
+  const batch=session(pool,files);
+  const date=d=>'2024-06-0'+d+'T12:00:00+03:00';
+  const review=(i,d)=>batch.step(i,false,date(d));
+  assert.equal((await review(0,3)).status,'ready');
+  assert.equal((await review(1,3)).status,'duplicate');
+  assert.equal((await review(2,3)).status,'error');
+  for(const [i,d] of [[3,4],[4,2],[5,4],[6,5]])assert.equal((await review(i,d)).source,'Воронка');
+  assert.equal((await pool.query('SELECT 1 FROM mp.funnel_versions WHERE day=$1',[day])).rowCount,0);
+  assert.equal((await batch.step(0,true)).added,1);
+  assert.equal((await batch.step(3,true)).updated,1);
+  assert.equal((await batch.step(4,true)).older,1);
+  assert.match((await batch.step(5,true)).detail,/тем же временем/);
+  await fs.copyFile(files[0].file,files[6].file);
+  assert.match((await batch.step(6,true)).detail,/изменился/);
+  assert.equal((await session(pool,files).step(1,false,date(3))).status,'duplicate');
+  const {rows:[current]}=await pool.query('SELECT metrics FROM mp.funnel_current WHERE day=$1',[day]);
+  assert.equal(current.metrics.buyoutCount,3);
+  assert.equal((await pool.query('SELECT 1 FROM mp.funnel_versions WHERE day=$1',[day])).rowCount,3);
+});
+
+test('0.8 key dates, 401 and diagnostics with the runtime role',{skip:!dbName},async t=>{
+  assert.match(dbName,/^mp_test_[a-z0-9_]+$/);
+  const api=require('./catalog.cjs');
+  const pool=new Pool({database:dbName});
+  t.after(()=>pool.end());
+  const role=(await pool.query("SELECT 1 FROM pg_roles WHERE rolname='mp_runtime'")).rowCount;
+  const runtime=new Pool({database:dbName,options:role?'-c role=mp_runtime':''});
+  t.after(()=>runtime.end());
+  const dir=await fs.mkdtemp(require('node:path').join(require('node:os').tmpdir(),'mp-dates-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  await pool.query('DELETE FROM mp.credentials');
+  const ids=['wildberries','analytics','default'];
+  const date=async n=>(await pool.query("SELECT to_char((now() AT TIME ZONE 'Europe/Moscow')::date+$1::int,'YYYY-MM-DD') AS day",[n])).rows[0].day;
+  const save=()=>api.credential(pool,dir,'saveKey',{ids,values:['test-token']});
+  const expiry=async n=>api.credential(pool,dir,'setExpiry',{ids,expires:await date(n)});
+  const status=async()=>(await api.keyStatus(pool))[0];
+  await save();
+  assert.equal((await status()).days,null);
+  await expiry(7);
+  assert.equal((await status()).days,7);
+  await assert.rejects(api.credential(pool,dir,'setExpiry',{ids,expires:'2026-02-31'}));
+  const old=await api.loadKey(runtime,dir,ids);
+  await expiry(-1);
+  await assert.rejects(old.check(),/Истёк/);
+  let calls=0;
+  const exec=()=>require('./execute.cjs').execute(runtime,dir,{origin:'office06',id:'daily',revision:1,preview:true,
+    params:'{"dateFrom":"2026-10-01","dateTo":"2026-10-01"}'},{fetcher:async()=>{calls++;return Response.json({},{status:401});}});
+  await assert.rejects(exec(),/Истёк/);
+  assert.equal(calls,0);
+  await expiry(0);
+  await assert.rejects(exec(),/401/);
+  assert.equal(calls,1);
+  assert.ok((await status()).rejected_at);
+  await old.response(200);
+  assert.equal((await status()).rejected_at,null);
+  await api.credential(pool,dir,'setExpiry',{ids,perpetual:true});
+  assert.equal((await status()).perpetual,true);
+  await save();
+  await assert.rejects(old.check(),/заменён/);
+  const diag=await require('./administration.cjs').administer(pool,{},'diagnostics');
+  assert.ok(diag.pg.port);
+  assert.ok(!JSON.stringify(diag).includes('test-token'));
+});

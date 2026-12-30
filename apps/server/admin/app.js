@@ -125,7 +125,7 @@ function status() {
   const tile=(title,v)=>el('article',el('small',title),el('b',String(v)));
   return [styled('div','stats',tile('HTTPS',online?'Работает':live?.fresh?'Ошибка':'Нет сигнала'),
     tile('Размер базы',state.info.size),tile('Новых заявок',state.devices.filter(d=>d.status==='pending').length)),
-    monitorNode(state),el('section',el('h2','PostgreSQL '+state.info.version),
+    state.diagnostics?diagnosticPanel(state.diagnostics):null,monitorNode(state),el('section',el('h2','PostgreSQL '+state.info.version),
       el('p','База '+state.info.name+' · Импортов '+state.imports.total+' · Последний импорт '+time(state.imports.latest)),
       el('p',online?'Сервер слушает '+live.host+':'+live.port+' · '+(live.allowed.join(', ')||'Только сервер'):
         'Проверьте службу, сертификат, интерфейс и порт. Состояние службы обновляется каждые 5 секунд.'),
@@ -161,7 +161,106 @@ function log() {
   return el('section',el('h2','Последние 100 событий'),grid(['Время','Событие','Пользователь или сеть','Устройство','IP'],
     state.log.map(item=>[time(item.happened_at),labels[item.event]??item.event,item.login,item.name,item.ip])));
 }
+async function batchDialog(folder,recursive) {
+  if(busy)return;
+  const {result:files,error}=await window.panel.invoke('chooseBatch',{folder,recursive});
+  if(!files)return notice(error||'',true);
+  if(!files.length)return notice('В выбранной папке нет файлов XLSX.',true);
+  const dialog=$('dialog');
+  const message=el('p');
+  const progress=el('progress');
+  const actions=styled('div','row');
+  const summary=el('div');
+  const list=el('div');
+  let stop=false;
+  const close=button('Закрыть',()=>{if(!busy)dialog.close();});
+  const cancel=button('Остановить после файла',()=>{stop=true;cancel.disabled=true;});
+  const title=el('h2','Проверка XLSX');
+  dialog.replaceChildren(styled('div','sticky',styled('div','row',title,actions),progress,message),summary,list,styled('p','error'));
+  dialog.addEventListener('close',()=>{window.panel.invoke('endBatch');run();},{once:true});
+  dialog.showModal();
+  const labels={ready:'Готов',saved:'Загружен',error:'Ошибка',duplicate:'Пропущен',waiting:'Уточните дату'};
+  for(const f of files) {
+    if(f.error) Object.assign(f,{status:'error',detail:f.error});
+    else if(!f.generated) f.status='waiting';
+  }
+  function details(done) {
+    const groups=new Map();
+    for(const f of files) {
+      if(!f.source)continue;
+      if(!groups.has(f.source))groups.set(f.source,{files:0,dates:[],rows:0});
+      const g=groups.get(f.source);
+      if(f.status!==(done?'saved':'ready'))continue;
+      g.files++;
+      g.rows+=f.rows;
+      g.dates.push(f.start||f.generated.slice(0,10),f.end||f.generated.slice(0,10));
+    }
+    const rows=[...groups].filter(([,g])=>g.files).map(([key,g])=>{
+      g.dates.sort();
+      return [key,g.files,g.rows,g.dates[0],g.dates.at(-1)];
+    });
+    summary.replaceChildren(el('p','Один кабинет WB. Время формирования указано по Москве. Для снимков показаны даты формирования.'),
+      rows.length?grid(['Отчёт','Файлов','Строк','С','По'],rows):'');
+    const entries=files.map(f=>{
+      const date=el('div',f.generated||'—');
+      if(!done&&(f.status==='waiting'||f.status==='error'&&!f.error)) {
+        const input=field('datetime-local',f.generated.slice(0,19),{step:1});
+        input.oninput=()=>{
+          f.generated=input.value?(input.value.length===16?input.value+':00':input.value)+'+03:00':'';
+        };
+        date.replaceChildren(input);
+      }
+      return [f.name,f.source,date,f.rows,styled('div',f.status==='error'?'error':f.status==='saved'?'state':'',
+        labels[f.status]||'Не проверен',f.detail?el('small',f.detail):null)];
+    });
+    list.replaceChildren(grid(['Файл','Отчёт','Сформирован','Строк','Результат'],entries));
+  }
+  async function process(write) {
+    if(busy)return;
+    const indexes=files.flatMap((f,i)=>(write?f.status==='ready':!f.error&&f.generated&&f.status!=='ready'&&f.status!=='duplicate')?[i]:[]);
+    stop=false;
+    busy=true;
+    cancel.disabled=false;
+    title.textContent=write?'Загрузка XLSX':'Проверка XLSX';
+    actions.replaceChildren(cancel);
+    progress.max=indexes.length||1;
+    progress.value=0;
+    progress.hidden=false;
+    dialog.scrollTop=0;
+    list.replaceChildren();
+    summary.replaceChildren();
+    try {
+      for(const index of indexes) {
+        if(stop)break;
+        const f=files[index];
+        message.textContent='Обработано '+progress.value+' из '+indexes.length+' · '+f.name;
+        const response=await window.panel.invoke(write?'saveFile':'checkFile',{index,generated:f.generated})
+          .catch(()=>({error:'Связь с панелью потеряна. Проверьте историю импорта.'}));
+        Object.assign(f,{detail:''},response.result||{status:'error',detail:response.error});
+        if(f.status==='saved') f.detail='Новых '+f.added+' · обновлено '+f.updated+' · исторических '+f.older;
+        progress.value++;
+      }
+    } finally {busy=false;}
+    const count=status=>files.filter(f=>f.status===status).length;
+    const total=key=>files.reduce((sum,f)=>sum+(f[key]||0),0);
+    const remaining=files.length-count('saved')-count('duplicate')-count('error')-count('ready');
+    const interrupted=stop&&progress.value<indexes.length;
+    title.textContent=interrupted?'Остановлено':write?'Итоги импорта':'Предварительная проверка';
+    message.textContent='Файлов '+files.length+' · готово к загрузке '+count('ready')+' · загружено '+count('saved')+
+      ' · дублей '+count('duplicate')+' · ошибок '+count('error')+' · без проверки '+remaining+
+      (write?' · новых строк '+total('added')+' · обновлено '+total('updated')+' · исторических '+total('older'):'');
+    progress.hidden=true;
+    actions.replaceChildren(close);
+    if(!write&&files.some(f=>!f.error&&f.status!=='ready'&&f.status!=='duplicate')) actions.append(button('Проверить оставшиеся',()=>process(false)));
+    if(!write&&remaining) message.append(' Для файлов без даты заполните время формирования и нажмите «Проверить оставшиеся».');
+    if(count('ready')) actions.append(button((write?'Продолжить':'Загрузить')+' ('+count('ready')+')',()=>process(true),'primary'));
+    details(write);
+  }
+  await process(false);
+}
+
 function reports() {
+  const recursive=field("checkbox","",{checked:true});
   const sources={funnel:'Воронка',ads:'Реклама',prices:'Цены',wb:'Остатки WB',fbs:'Остатки FBS'};
   const select=el('select');
   for(const [key,name] of Object.entries(sources)) select.add(new Option(name,key));
@@ -189,11 +288,81 @@ function reports() {
     } finally { inspect.disabled=false; }
   });
   return [el('section',el('h2','Исходные отчёты одного кабинета'),
-    el('p','Выбирайте исходные книги с одним листом. Перед записью проверьте сводку. Цены и остатки сохраняются на момент формирования.'),styled('div','row',choose,inspect),
+    el('p','Выбирайте исходные книги с одним листом. Перед записью проверьте сводку. Цены и остатки сохраняются на момент формирования.'),styled('div','row',choose,
+      button('Выбрать несколько XLSX',()=>batchDialog(false,false)),
+      button('Загрузить папку',()=>batchDialog(true,recursive.checked)),inspect),
+    el('p',recursive,' Включить вложенные папки'),
     el('p','Проверка охватывает общий период от первой до последней даты данных. Для снимков используется время Москвы. Наличие строк не гарантирует полноту дня.'),gaps),
     el('section',el('h2','Последние 100 импортов'),grid(['Источник','Файл','Сформирован','Загружен','Строк'],
     state.history.map(r=>[sources[r.source],el('div',r.filename,button('Строки',()=>inspectImport(r))),time(r.generated_at),time(r.received_at),r.row_count])))];
 }
+function expiryControls(key) {
+  const mode=el('select');
+  mode.add(new Option('Срок не указан','unknown'));
+  mode.add(new Option('До указанной даты','date'));
+  mode.add(new Option('Бессрочный','perpetual'));
+  mode.value=key?.expires?'date':key?.perpetual?'perpetual':'unknown';
+  const date=field('date',key?.expires||'');
+  mode.onchange=()=>{date.hidden=mode.value!=='date';date.required=!date.hidden;};
+  mode.onchange();
+  return {node:el('label','Срок действия',mode,date,el('small','Дата включительно, по Москве. Предупреждение появится за 7 дней.')),
+    value:()=>({expires:mode.value==='date'?date.value:null,perpetual:mode.value==='perpetual'})};
+}
+function keyState(k) {
+  const days=k.days;
+  const label=k.expires?k.expires.split('-').reverse().join('.')+(days<0?' · истёк':days===0?' · последний день':' · осталось дней '+days):
+    k.perpetual?'Бессрочный':'Срок не указан';
+  return styled('div',k.rejected_at||days!=null&&days<=0?'error':days==null?'':days<=3?'urgent':days<=7?'pending':'state',
+    label,k.rejected_at?el('div','HTTP 401 · проверьте авторизацию ('+time(k.rejected_at)+')'):null);
+}
+function jobNamesForKey(key) {
+  const {templates}=state.catalog;
+  return state.jobs.filter(job=>{
+    const {entries,origin}=JSON.parse(job.source);
+    const visited=new Set();
+    function uses(id) {
+      if(visited.has(id))return false;
+      visited.add(id);
+      const t=templates.find(t=>t.origin===origin&&t.id===id);
+      return t&&((t.connection===key.connection_id&&t.endpoint===key.endpoint&&t.profile===key.profile)||t.dependencies.some(uses));
+    }
+    return entries.some(e=>uses(e.templateId));
+  }).map(j=>j.name);
+}
+function diagnosticPanel({keys,pg}) {
+  const alerts=keys.filter(k=>k.rejected_at||k.days!=null&&k.days<=7);
+  const rows=list=>grid(['Подключение','Срок действия','Выгрузки'],list.map(k=>{
+    const c=state.catalog.configs.find(c=>c.id===k.connection_id);
+    const ep=c?.endpoints.find(e=>e.id===k.endpoint);
+    const jobs=jobNamesForKey(k);
+    return [el('div',c?c.name+' · '+c.account:k.connection_id,el('small',(ep?.name||k.endpoint)+' · '+k.profile)),keyState(k),
+      jobs.length?el('details',el('summary','Всего '+jobs.length),el('p',jobs.join(', '))):'—'];
+  }));
+  const openKeys=button('Перейти к подключениям API',()=>{page=6;run();});
+  const node=el('section',styled('div','row',el('h2','Состояние API-ключей'),openKeys),
+    alerts.length?el('div',styled('b','urgent','Требуют проверки · '+alerts.length),rows(alerts)):null,
+    keys.length?el('details',el('summary','Все ключи · '+keys.length+' · срок не указан у '+keys.filter(k=>!k.expires&&!k.perpetual).length),
+      rows(keys)):el('small','Ключей пока нет.'),
+    el('hr'),el('b','PostgreSQL · порт '+pg.port+' · '+(pg.addresses||'TCP отключён')),
+    styled('div',pg.local&&!pg.remote?'state':'urgent',pg.local?'Сетевые интерфейсы для удалённого доступа не указаны.':
+      'Проверьте listen_addresses. Указаны адреса помимо локальных.'),
+    el('small','Удалённых сеансов с видимым адресом · '+pg.remote+' · без доступного адреса · '+pg.unknown+
+      '. Видимость сеансов зависит от прав PostgreSQL. Брандмауэр и доступность из интернета не проверяются.'));
+  node.id='diagnostics';
+  return node;
+}
+async function refreshDiagnostics() {
+  const node=$('#diagnostics');
+  if(!node||busy||$('dialog').open)return;
+  const {result}=await window.panel.invoke('diagnostics');
+  if(!node.isConnected)return;
+  if(!result) return node.replaceChildren(el('p','Не удалось обновить сведения о ключах и PostgreSQL.'));
+  state.diagnostics=result;
+  state.catalog.keys=result.keys;
+  node.replaceWith(diagnosticPanel(result));
+}
+setInterval(refreshDiagnostics,60000);
+
 function connections() {
   const {configs,keys}=state.catalog;
   const add=button('Новое подключение',()=>{
@@ -203,14 +372,20 @@ function connections() {
     ask('Добавить стандартные адреса',el('label','Маркетплейс',select),'Проверить',()=>run('preset',{id:select.value}));
   });
   const result=[el('section',el('h2','Рабочие подключения'),
-    el('p','Для переноса существующих настроек сразу выберите пакет. Проверьте адреса перед вводом ключа. Запросы к площадкам пока не выполняются.'),
+    el('p','Для переноса существующих настроек сразу выберите пакет. Перед вводом ключа проверьте адрес и укажите срок действия, если он известен.'),
     styled('div','row',add,button('Импорт пакета JSON',()=>run('importConfig'),'primary')))];
   for (const c of configs) {
     const rows=[];
     for (const ep of c.endpoints) for (const p of c.profiles.filter(p=>p.headers.length)) {
       const ids=[c.id,ep.id,p.id];
       const saved=keys.find(k=>k.connection_id===c.id && k.endpoint===ep.id && k.profile===p.id);
+      const setDate=()=>{
+        const expiry=expiryControls(saved);
+        ask('Срок действия API-ключа',[el('p',c.name+' · '+ep.name+' · '+p.name),expiry.node],
+          'Сохранить',()=>run('setExpiry',{ids,...expiry.value()}));
+      };
       const edit=()=>{
+        const expiry=expiryControls();
         const fields=p.headers.map(h=>{
           const input=el('input');
           Object.assign(input,{type:'password',required:true,autocomplete:'new-password',maxLength:8192});
@@ -219,19 +394,19 @@ function connections() {
         ask(saved?'Заменить ключ?':'Авторизация',[
           el('p',c.name+' · '+p.name),el('code',ep.url),
           ...fields.map((input,i)=>el('label',p.headers[i].name,input,
-            el('small',p.headers[i].prefix?'Без префикса '+p.headers[i].prefix:'')))],
+            el('small',p.headers[i].prefix?'Без префикса '+p.headers[i].prefix:''))),expiry.node],
           'Сохранить',async()=>{
             const values=fields.map(input=>input.value);
             fields.forEach(input=>input.value='');
-            await run('saveKey',{ids,values});
+            await run('saveKey',{ids,values,...expiry.value()});
           });
       };
-      rows.push([el('div',ep.name,el('small',ep.url)),p.name,saved?time(saved.changed_at):'Нет ключа',
-        el('div',button(saved?'Заменить':'Ввести ключ',edit),saved?button('Проверить хранение',()=>run('checkKey',{ids})):null,
+      rows.push([el('div',ep.name,el('small',ep.url)),p.name,saved?el('div',keyState(saved),el('small','Сохранён '+time(saved.changed_at))):'Нет ключа',
+        el('div',button(saved?'Заменить':'Ввести ключ',edit),saved?button('Срок действия',setDate):null,saved?button('Проверить хранение',()=>run('checkKey',{ids})):null,
           saved?button('Удалить',()=>ask('Удалить ключ?',el('p',ep.url+' · '+p.name),'Удалить',()=>run('clearKey',{ids}),true)):null)]);
     }
     result.push(el('section',el('h2',c.name+' · '+c.account),
-      rows.length?grid(['Адрес','Профиль','Сохранён','Действия'],rows):el('p',c.endpoints.map(e=>e.url).join(', '))));
+      rows.length?grid(['Адрес','Профиль','Ключ и срок','Действия'],rows):el('p',c.endpoints.map(e=>e.url).join(', '))));
   }
   return result;
 }
@@ -409,7 +584,7 @@ function draw() {
       button('Подготовить базу',()=>ask('Обновить схему?',el('p',state.info.name),'Обновить',()=>run('migrate')),'primary')));
     return;
   }
-  $('nav').replaceChildren(...pages.map((title,i)=>button(title,()=>{page=i;notice('');draw();},page===i?'selected':'')));
+  $('nav').replaceChildren(...pages.map((title,i)=>button(title,()=>{page=i;notice('');draw();if(i===0)refreshDiagnostics();},page===i?'selected':'')));
   const render = [status,users,devices,settings,log,reports,connections,templates,apiLog,jobsView][page];
   $('#view').replaceChildren(...[render()].flat());
 }

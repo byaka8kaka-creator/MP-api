@@ -25,7 +25,7 @@ async function open() {
   win.removeMenu();
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
   win.webContents.on('will-navigate',e=>e.preventDefault());
-  let picked;
+  let picked,batch;
   ipcMain.handle('admin',async (event,action,data)=>{
     if (event.sender!==win.webContents || event.senderFrame!==win.webContents.mainFrame || event.senderFrame.url!==url) return {error:'Доступ закрыт.'};
     try {
@@ -54,7 +54,7 @@ async function open() {
           buttons:['Отмена','Сохранить'],defaultId:0,cancelId:0})).response===1)};
       if(['deleteJob','saveJob','startJob','execute','stop','storage'].includes(action))
         return {result:await require('../queue.cjs').action(pool,action,data)};
-      if (['checkKey','saveKey','clearKey'].includes(action)) {
+      if (['checkKey','saveKey','clearKey','setExpiry'].includes(action)) {
         return {result:await require('../catalog.cjs').credential(pool,path.dirname(adminFile),action,data)};
       }
       if (action==='importConfig'||action==='preset') {
@@ -76,13 +76,27 @@ async function open() {
         return {result:confirmation.response?await api.commit(pool,pack,preview):'Импорт отменён.'};
       }
       if (action==='coverage') return {result:await require('../reports.cjs').coverage(pool)};
+      if(action==='chooseBatch') {
+        const options=data.folder?{properties:['openDirectory']}:
+          {properties:['openFile','multiSelections'],filters:[{name:'WB',extensions:['xlsx']}]};
+        const {filePaths}=await dialog.showOpenDialog(win,options);
+        if(!filePaths.length) return {};
+        const api=require('./batch.cjs');
+        const files=await api.collect(filePaths,data.folder,data.recursive);
+        batch=api.session(pool,files);
+        return {result:batch.items};
+      }
+      if(action==='checkFile'||action==='saveFile') {
+        if(!batch) return {error:'Выберите файлы заново.'};
+        return {result:await batch.step(data.index,action==='saveFile',data.generated)};
+      }
+      if(action==='endBatch') { batch=null;return {}; }
       if (action==='chooseReport') {
         const {filePaths}=await dialog.showOpenDialog(win,{properties:['openFile'],filters:[{name:'WB',extensions:['xlsx']}]});
         picked=filePaths[0];
         if (!picked) return {};
         const name=path.basename(picked);
-        const match=name.match(/(\d\d)\.(\d\d)\.(\d{4}) (\d\d)-(\d\d)-(\d\d)\.xlsx$/i);
-        const generated=match?match[3]+'-'+match[2]+'-'+match[1]+'T'+match.slice(4).join(':')+'+03:00':'';
+        const generated=require('./batch.cjs').timestamp(name);
         return {result:{name,generated}};
       }
       if (action==='report') {
@@ -107,7 +121,7 @@ async function open() {
       }
       const known = ['Создайте роль','Проверьте','Адрес отсутствует','Укажите локальный','Разрешены только','Обновите список','Логин —','Пользователь не найден'];
       if (known.some(prefix=>e.message.startsWith(prefix))) return {error:e.message};
-      if (['checkKey','saveKey','clearKey'].includes(action)) return {error:'Проверьте значения полей, права на каталог и исходный api-master.key.'};
+      if (['checkKey','saveKey','clearKey','setExpiry'].includes(action)) return {error:'Проверьте значения полей, права на каталог и исходный api-master.key.'};
       if (['importConfig','preset'].includes(action)) return {error:/^(Конфликт|Нет подключений)/.test(e.message)?e.message:'Проверьте пакет MP API, зависимости шаблонов и версию базы.'};
       if (action==='report') return {error:/^(Строка |Заголовки |Укажите |Нет строк|Есть строки|Нужен |Выберите )/.test(e.message)?e.message:'Не удалось загрузить XLSX. Проверьте формат исходного файла и схему базы.'};
       if (e.code==='23505') return {error:'Такой логин уже есть.'};

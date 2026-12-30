@@ -58,7 +58,7 @@ function parseReport(sheet,source) {
   return [...rows.values()];
 }
 async function prepare(file,source,generated) {
-  if (!Object.hasOwn(names,source)) throw Error('Выберите источник.');
+  if (source!=='auto' && !Object.hasOwn(names,source)) throw Error('Выберите источник.');
   if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(Z|[+-]\d\d:\d\d)$/.test(generated) ||
     !Number.isFinite(Date.parse(generated)) || Date.parse(generated)>Date.now() ||
     new Date(generated.slice(0,10)).toISOString().slice(0,10)!==generated.slice(0,10))
@@ -67,6 +67,15 @@ async function prepare(file,source,generated) {
   const book=new Excel.Workbook();
   await book.xlsx.load(bytes);
   if (book.worksheets.length!==1) throw Error('Нужен один лист.');
+  if(source==='auto') {
+    const header=book.worksheets[0].getRow(1).values.slice(1);
+    source=Object.keys(formats).find(k=>{
+      const fields=formats[k].split('|');
+      return header.length===fields.length&&fields.every(f=>header.includes(f));
+    });
+    if(!source&&header.includes('Статистика (JSON)')) source='funnel';
+    if(!source) throw Error('Заголовки не соответствуют известным отчётам WB.');
+  }
   const rows=parseReport(book.worksheets[0],source);
   const days=[...new Set(rows.map(r=>r.day).filter(Boolean))].sort();
   const quantity=['wb','fbs'].includes(source)?rows.reduce((n,r)=>n+r.payload['Количество'],0):null;

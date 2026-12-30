@@ -14,7 +14,7 @@ async function overview(db, cfg) {
   const first = async sql => (await db.query(sql)).rows[0];
   const info = await first(`SELECT current_database() AS name,current_setting('server_version') AS version,
     pg_size_pretty(pg_database_size(current_database())) AS size,
-    to_regclass('mp.api_attempts') IS NOT NULL AND to_regclass('mp.queue') IS NOT NULL AND to_regclass('mp.api_runs') IS NOT NULL AND to_regclass('mp.credentials') IS NOT NULL AND to_regclass('mp.wb_versions') IS NOT NULL AND to_regclass('mp.listener') IS NOT NULL AS ready`);
+    EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='mp' AND table_name='credentials' AND column_name='rejected_at') AND to_regclass('mp.api_attempts') IS NOT NULL AND to_regclass('mp.queue') IS NOT NULL AND to_regclass('mp.api_runs') IS NOT NULL AND to_regclass('mp.credentials') IS NOT NULL AND to_regclass('mp.wb_versions') IS NOT NULL AND to_regclass('mp.listener') IS NOT NULL AS ready`);
   if (!info.ready) return { info };
   const users = (await db.query('SELECT login, enabled FROM mp.users ORDER BY login')).rows;
   const devices = (await db.query(`SELECT id, login, name, host(address) AS ip, status, requested_at, last_seen
@@ -36,9 +36,18 @@ async function overview(db, cfg) {
     job.schedule=schedule;
     delete job.definition;
   }
-  return { jobs, ...await monitor(db), runs, catalog:await require('./catalog.cjs').catalog(db), history, info, users, devices, log, listener, imports, interfaces:interfaces(), network:await network(db,cfg) };
+  return { jobs, diagnostics:await diagnostics(db), ...await monitor(db), runs, catalog:await require('./catalog.cjs').catalog(db), history, info, users, devices, log, listener, imports, interfaces:interfaces(), network:await network(db,cfg) };
 }
 
+async function diagnostics(db) {
+  const {rows:[pg]}=await db.query(`SELECT current_setting('listen_addresses') AS addresses,
+    current_setting('port') AS port,
+    count(*) FILTER(WHERE client_addr IS NOT NULL AND NOT (client_addr <<= inet '127.0.0.0/8' OR client_addr=inet '::1'))::int AS remote,
+    count(*) FILTER(WHERE client_addr IS NULL AND pid<>pg_backend_pid())::int AS unknown
+    FROM pg_stat_activity WHERE backend_type='client backend'`);
+  pg.local=pg.addresses.split(',').every(a=>['','127.0.0.1','::1','localhost'].includes(a.trim().toLowerCase()));
+  return {pg,keys:await require('./catalog.cjs').keyStatus(db)};
+}
 async function monitor(pool) {
   const storage=(await pool.query(`SELECT *,heartbeat>now()-interval '20 seconds' online FROM mp.storage`)).rows[0];
   const queue=(await pool.query(`SELECT id,name,state,created,started,finished,progress,slot,cancel FROM mp.queue
@@ -48,6 +57,7 @@ async function monitor(pool) {
   return {queue,storage,coverage};
 }
 async function administer(pool,cfg,action,data={}) {
+  if (action==='diagnostics') return diagnostics(pool);
   if (action==='monitor') return monitor(pool);
   if (action === 'overview') return overview(pool,cfg);
   if (action === 'migrate') return migrate(pool);

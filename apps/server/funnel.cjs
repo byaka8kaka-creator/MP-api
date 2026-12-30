@@ -66,7 +66,7 @@ async function persist(pool,{source,generated,rows,filename,checksum},beforeComm
       AS r(day date,nm_id bigint,sku text,title text,brand text,metrics jsonb)
       ON CONFLICT DO NOTHING`, [JSON.stringify(rows), generated, result.rows[0].id]);
     if (added.rowCount !== rows.length) throw new Error('Есть строки с тем же временем в другой книге. Импорт отменён, сверьте версии.');
-    if (beforeCommit) await beforeCommit(db,added.rowCount);
+    if (beforeCommit) await beforeCommit(db,added.rowCount,result.rows[0].id);
     await db.query('COMMIT');
     return { versions: added.rowCount };
   } catch (error) {
