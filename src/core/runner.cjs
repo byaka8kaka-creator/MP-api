@@ -122,7 +122,7 @@ async function receive(source, values, position, credentials, context) {
         status = response.status;
         headers = response.headers;
         if (!response.ok) {
-          try { raw = await responseText(response, 16 * 1024); } catch { raw = ''; }
+          try { raw = await responseText(response, context.errorBytes ?? 16 * 1024); } catch { raw = ''; }
         } else {
           raw = await responseText(response, source.template.maxResponseBytes);
         }
@@ -133,6 +133,7 @@ async function receive(source, values, position, credentials, context) {
       retryDelay = release(status, headers);
     }
     const elapsedMs = Math.round(performance.now() - started);
+    if (context.onRaw) await context.onRaw(raw);
     if (status) await onResponse(status, attempt, elapsedMs);
     signal?.throwIfAborted();
     if (!transportError && status >= 200 && status < 300) {

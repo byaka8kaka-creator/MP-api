@@ -91,4 +91,24 @@ BEGIN
 END $$;
 CREATE OR REPLACE TRIGGER keep_template BEFORE UPDATE ON mp.templates
  FOR EACH ROW EXECUTE FUNCTION mp.keep_template();
+CREATE TABLE IF NOT EXISTS mp.jobs(
+ id text PRIMARY KEY, name text NOT NULL, definition text NOT NULL,
+ enabled boolean NOT NULL DEFAULT false, cursor_at timestamptz NOT NULL DEFAULT now(),
+ revision int NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS mp.queue(
+ id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, job_id text, name text NOT NULL,
+ slot timestamptz, created timestamptz DEFAULT now(), started timestamptz, finished timestamptz,
+ state text NOT NULL DEFAULT 'queued', cancel boolean DEFAULT false,
+ progress text DEFAULT '', snapshot text NOT NULL, UNIQUE(job_id,slot)
+);
+CREATE INDEX IF NOT EXISTS queue_pending ON mp.queue(id) WHERE finished IS NULL;
+ALTER TABLE mp.api_runs ADD COLUMN IF NOT EXISTS queue_id bigint;
+ALTER TABLE mp.api_attempts ADD COLUMN IF NOT EXISTS archive text;
+CREATE TABLE IF NOT EXISTS mp.storage(
+ id int PRIMARY KEY CHECK(id=1), hours int DEFAULT 48 CHECK(hours BETWEEN 0 AND 720),
+ cap int DEFAULT 10 CHECK(cap BETWEEN 1 AND 1000), reserve int DEFAULT 50 CHECK(reserve BETWEEN 0 AND 1000),
+ warning text, used bigint DEFAULT 0, heartbeat timestamptz
+);
+INSERT INTO mp.storage(id) VALUES(1) ON CONFLICT DO NOTHING;
 COMMIT;

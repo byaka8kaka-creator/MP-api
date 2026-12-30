@@ -4,3 +4,5 @@ section,article,dialog{background:white;border:1px solid #dae5df;border-radius:1
 td small{white-space:nowrap}td{overflow-wrap:anywhere;min-width:85px}td code{min-width:19ch}td:last-child{min-width:116px}nav button{line-height:1.35}
 aside{overflow:auto}nav{margin:24px 0}td small{white-space:normal}
 dialog:has(pre),dialog:has(table){width:min(1060px,94vw)}dialog:has(#requestProgress){width:min(620px,94vw)}dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:42vh;overflow:auto;background:#f3f6f5;padding:12px}summary{cursor:pointer;color:#09694b}dialog td{min-width:54px}dialog td:first-child{min-width:160px}dialog textarea{font:14px/1.45 Consolas,monospace}
+dialog .sticky{position:sticky;top:-22px;background:white;padding:12px 0;z-index:2;border-bottom:1px solid #dae5df;margin-bottom:12px}
+.sticky h2{margin:0}dialog:has(textarea){width:min(670px,94vw)}input[type=checkbox]{width:auto}fieldset{border:1px solid #c8d8d1;border-radius:8px;margin:12px 0}fieldset label{margin:5px 0}fieldset .row{gap:5px}fieldset .row label{display:flex;align-items:center;font-size:13px}fieldset input[type=number]{width:90px}

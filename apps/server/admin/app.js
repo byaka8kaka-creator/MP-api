@@ -1,5 +1,5 @@
 const $ = selector => document.querySelector(selector);
-const pages = ['Состояние сервера','Пользователи','Устройства','Доступ по сети','Журнал доступа','Загрузки WB','Подключения API','Шаблоны запросов','Журнал API'];
+const pages = ['Состояние сервера','Пользователи','Устройства','Доступ по сети','Журнал доступа','Загрузки WB','Подключения API','Шаблоны запросов','Журнал API','Выгрузки'];
 const labels = {
   pending:'Заявка', approved:'Доступ разрешён', revoked:'Доступ отозван', denied:'Вход отклонён',
   device_approved:'Устройство подтверждено', device_revoked:'Отзыв или отказ',
@@ -125,7 +125,7 @@ function status() {
   const tile=(title,v)=>el('article',el('small',title),el('b',String(v)));
   return [styled('div','stats',tile('HTTPS',online?'Работает':live?.fresh?'Ошибка':'Нет сигнала'),
     tile('Размер базы',state.info.size),tile('Новых заявок',state.devices.filter(d=>d.status==='pending').length)),
-    el('section',el('h2','PostgreSQL '+state.info.version),
+    monitorNode(state),el('section',el('h2','PostgreSQL '+state.info.version),
       el('p','База '+state.info.name+' · Импортов '+state.imports.total+' · Последний импорт '+time(state.imports.latest)),
       el('p',online?'Сервер слушает '+live.host+':'+live.port+' · '+(live.allowed.join(', ')||'Только сервер'):
         'Проверьте службу, сертификат, интерфейс и порт. Состояние службы обновляется каждые 5 секунд.'),
@@ -237,7 +237,8 @@ function connections() {
 }
 function view(title,...items) {
   const box=$('dialog');
-  box.replaceChildren(el('h2',title),...items,button('Закрыть',()=>box.close()));
+  box.replaceChildren(styled('div','row sticky',el('h2',title),button('Закрыть',()=>box.close())),...items);
+  box.scrollTop=0;
   box.showModal();
 }
 async function inspectImport(r) {
@@ -251,12 +252,12 @@ async function inspectRun(id) {
   const sent=result.flatMap(r=>r.advert_ids||[]);
   const preview=el('pre');
   const summary=el('div');
-  const show=async r=>{
-    const {result:raw,error}=await window.panel.invoke('sample',{id,seq:r.seq});
+  const show=async (r,auto=false)=>{
+    const {result:raw,error}=await window.panel.invoke(r.archive?'archived':'sample',{id,seq:r.seq});
     preview.textContent=error||raw||'Фрагмент недоступен';
     try {
       const body=JSON.parse(raw);
-      preview.textContent=JSON.stringify(body,null,2);
+      if(!r.archive) preview.textContent=JSON.stringify(body,null,2);
       if (r.path==='/adv/v1/promotion/count' && Array.isArray(body.adverts)) {
         const eligible=new Set(body.adverts.filter(g=>[7,9,11].includes(g.status))
           .flatMap(g=>g.advert_list.map(v=>String(v.advertId))));
@@ -270,15 +271,38 @@ async function inspectRun(id) {
           el('small','Проверяйте на завершённой полной загрузке с этим фильтром и одностраничным справочником. При тесте отправляется только первая часть.'));
       }
     } catch { /* Truncated previews remain plain text. */ }
+    if(auto||!$('dialog').open) return;
+    const output=el('pre',preview.textContent);
+    const search=el('input');
+    search.placeholder='Найти в ответе';
+    const find=()=>{
+      const index=output.textContent.indexOf(search.value);
+      if(index<0||!search.value) return;
+      const range=document.createRange();
+      range.setStart(output.firstChild,index);
+      range.setEnd(output.firstChild,index+search.value.length);
+      const selection=window.getSelection();
+      selection.removeAllRanges();selection.addRange(range);
+      output.scrollTop+=range.getBoundingClientRect().top-output.getBoundingClientRect().top-50;
+    };
+    const close=()=>popup.close();
+    const popup=el('dialog',styled('div','row sticky',el('h2','Ответ · '+r.path+' · № '+r.seq),button('Закрыть',close)),
+      search,button('Найти',find),output,r.archive&&!error?button('Сохранить JSON',async()=>{
+        const res=await window.panel.invoke('archived',{id,seq:r.seq,download:true});
+        if(res.error) output.textContent=res.error;
+      }):null);
+    document.body.append(popup);
+    popup.onclose=()=>popup.remove();
+    popup.showModal();
   };
   view('Запуск № '+id,summary,
     result.length?grid(['Запрос','Часть / стр.','Попытка','HTTP / мс','Строк','Пауза','ID кампаний'],result.map(r=>[
-      el('div',r.path,r.available?button('Ответ',()=>show(r)):null),r.batch+' / '+r.page,r.attempt,
+      el('div',r.path,r.available?button('Ответ',()=>show(r)):el('small',({empty:'Пустой ответ',off:'Хранение отключено',failed:'Ошибка архива'})[r.archive]||'Нет ответа')),r.batch+' / '+r.page,r.attempt,
       (r.network||r.status||'—')+' / '+(r.elapsed_ms??'—'),r.received,r.retry_ms?Math.ceil(r.retry_ms/1000)+' с':'—',
       r.advert_ids?el('details',el('summary',r.advert_ids.length+' ID'),el('p',r.advert_ids.join(', '))):'—'
-    ])):el('p','Подробности доступны для новых запусков 0.6.1 с HTTP-запросами.'),preview);
+    ])):el('p','Подробности доступны для новых запусков 0.6.1 с HTTP-запросами.'));
   const first=result.find(r=>r.available&&r.path==='/adv/v1/promotion/count')||result.find(r=>r.available);
-  if(first) await show(first);
+  if(first?.path==='/adv/v1/promotion/count') {await show(first,true); if(!summary.childNodes.length) summary.append(el('small','Сверка недоступна. Проверьте ответ справочника.'));}
 }
 async function editTemplate(t) {
   const {result,error}=await window.panel.invoke('revisions',{id:t.id,origin:t.origin});
@@ -296,20 +320,6 @@ async function editTemplate(t) {
       origin:t.origin,id:t.id,revision:t.revision,config:editor.value
     }));
 }
-let countdown;
-window.panel.progress(message=>{
-  clearInterval(countdown);
-  const label=$('#requestProgress');
-  if (!label) return;
-  if (typeof message==='string') {label.textContent=message;return;}
-  const tick=()=>{
-    const seconds=Math.max(0,Math.ceil((message.until-Date.now())/1000));
-    label.textContent=message.label+' · '+seconds+' с';
-    if (!seconds) clearInterval(countdown);
-  };
-  countdown=setInterval(tick,250);
-  tick();
-});
 function launch(t) {
   const values=el('textarea');
   values.rows=6;
@@ -335,13 +345,6 @@ function launch(t) {
   const mode=el('select');
   mode.add(new Option('Тест первой страницы без записи','test'));
   mode.add(new Option('Полная загрузка WB в аналитику','save'));
-  const label=el('p');
-  label.id='requestProgress';
-  const stop=button('Остановить',async()=>{
-    stop.disabled=true;
-    await window.panel.invoke('stop');
-  },'danger');
-  stop.hidden=true;
   const connection=state.catalog.configs.find(c=>c.id===t.connection);
   ask('Запуск · '+t.name,[
     el('p',t.method+' '+connection.endpoints.find(e=>e.id===t.endpoint).url.replace(/\/$/,'')+t.path),
@@ -353,28 +356,14 @@ function launch(t) {
     el('label','Параметры запроса (JSON)',values),
     el('small','Заполните обязательные поля вместо null. Даты в формате ГГГГ-ММ-ДД. Относительные даты рассчитываются по времени сервера.'),
     t.dependencies.length?el('label','Параметры справочников по ID (JSON)',deps):null,
-    el('p','Рабочая среда. Даже при тесте справочники загружаются полностью. Не закрывайте панель до завершения.'),
-    label,stop
-  ],'Запустить',async()=>{
-    const preview=mode.value==='test';
-    stop.hidden=false;
-    stop.disabled=false;
-    label.textContent='Подготовка…';
-    mode.disabled=values.disabled=deps.disabled=true;
-    try {
-      await run('execute',{id:t.id,origin:t.origin,revision:t.revision,preview,maxAttempts:attempts.valueAsNumber,delaySeconds:delay.valueAsNumber,params:values.value,dependencies:deps.value});
-    } finally {
-      clearInterval(countdown);
-      mode.disabled=values.disabled=deps.disabled=false;
-      stop.hidden=true;
-      label.textContent='';
-    }
-  });
+    el('p','Рабочая среда. Даже при тесте справочники загружаются полностью. После постановки в очередь панель можно закрыть. Прогресс виден в разделе «Состояние сервера».')
+  ],'В очередь',()=>run('execute',{id:t.id,origin:t.origin,revision:t.revision,preview:mode.value==='test',
+    maxAttempts:attempts.valueAsNumber,delaySeconds:delay.valueAsNumber,params:values.value,dependencies:deps.value}));
 }
 function apiLog() {
   return el('section',el('h2','Последние 100 запусков'),
     grid(['Начало','Шаблон','Запросов','Последний HTTP','Результат'],state.runs.map(r=>[
-      el('div',time(r.started),button('Подробнее № '+r.id,()=>inspectRun(r.id))),el('div',r.template,el('small',r.preview?'Тест':'Загрузка')),r.requests,r.status,
+      el('div',time(r.started),r.queue_id?el('small','Очередь № '+r.queue_id):null,button('Подробнее № '+r.id,()=>inspectRun(r.id))),el('div',r.template,el('small',r.preview?'Тест':'Загрузка')),r.requests,r.status,
       el('div',r.message,r.finished?el('small',time(r.finished)):null)
     ])));
 }
@@ -396,7 +385,7 @@ function templates() {
         return [el('div',el('small',t.folder),t.name,el('small','Редакция '+t.revision),
             el('details',el('summary','Состав'),el('p','Источник '+t.origin),el('p','ID '+t.id),
               el('p','Безопасные повторы · '+(t.safe?'да':'нет')),
-              ...(t.refs||[]).map(r=>el('p',r.key+' · фильтр '+JSON.stringify(r.filter??'нет')+' · размер части '+(r.batch??'не задан'))),
+              ...(t.refs||[]).map(r=>el('p',r.key+' · массив '+(r.expand||'—')+' · формат '+(r.encoding||'—')+' · фильтр '+JSON.stringify(r.filter??'нет')+' · размер части '+(r.batch??'не задан'))),
               el('p','Параметры · '+(t.parameters.join(', ')||'нет')),
               el('p','Путь к строкам · '+(t.rows||'корень')),
               t.period?.daysPerRequest?el('p','Дней на запрос · '+t.period.daysPerRequest):null)),
@@ -421,8 +410,124 @@ function draw() {
     return;
   }
   $('nav').replaceChildren(...pages.map((title,i)=>button(title,()=>{page=i;notice('');draw();},page===i?'selected':'')));
-  const render = [status,users,devices,settings,log,reports,connections,templates,apiLog][page];
+  const render = [status,users,devices,settings,log,reports,connections,templates,apiLog,jobsView][page];
   $('#view').replaceChildren(...[render()].flat());
 }
 $('#refresh').onclick=()=>run();
 run();
+
+function monitorNode({storage:s,queue,coverage}) {
+  const states={running:'Выполняется',queued:'В очереди',done:'Готово',failed:'Ошибка',stopped:'Остановлено',missed:'Пропущено'};
+  const node=el('section',styled('div','row',el('h2','Очередь выгрузок'),
+    styled('b',s.online?'state':'pending',s.online?'Служба работает':'Нет сигнала исполнителя')),
+    el('small','Архив ответов · '+(s.used/1048576).toFixed(1)+' МБ из '+s.cap+' ГБ · '+s.hours+' ч'),
+    s.warning?styled('p','error',s.warning):null,
+    grid(['№','Задание','По плану / создано','Статус','Ход выполнения'],queue.map(q=>{
+      let detail=q.progress;
+      if(q.state==='running'&&detail) {
+        try {
+          const {label,until}=JSON.parse(detail);
+          detail=label+(until?' · '+Math.max(0,Math.ceil((until-Date.now())/1000))+' с':'');
+        } catch { /* plain text */ }
+      }
+      return [q.id,q.name,time(q.slot||q.created),el('div',states[q.state],q.finished?el('small',time(q.finished)):
+        q.cancel?' · остановка':button('Остановить',()=>ask('Остановить № '+q.id+'?',el('p',q.name),'Остановить',()=>run('stop',{id:q.id}),true))),detail];
+    })),
+    coverage.length?el('div',el('h2','По расписанию за последние 24 часа'),
+      grid(['Выгрузка','Запусков по плану','Готово','Пропущено'],coverage.map(r=>[r.name,r.expected,r.completed,r.missed]))):null);
+  node.id='panelQueue';
+  return node;
+}
+let polling=false;
+setInterval(async()=>{
+  const node=$('#panelQueue');
+  if(!node||busy||polling||$('dialog').open)return;
+  polling=true;
+  try {
+    const {result}=await window.panel.invoke('monitor');
+    if(result&&node.isConnected) node.replaceWith(monitorNode(result));
+    else if(!result) node.replaceChildren(el('p','Нет связи с базой. Нажмите «Обновить».'));
+  } finally {polling=false;}
+},2000);
+function field(type,value,attrs={}) {
+  return Object.assign(el('input'),{type,value,...attrs});
+}
+function storageView() {
+  const s=state.storage;
+  const hours=field('number',s.hours,{required:true,min:0,max:720});
+  const cap=field('number',s.cap,{required:true,min:1,max:1000});
+  const reserve=field('number',s.reserve,{required:true,min:0,max:1000});
+  ask('Временные ответы API',[el('label','Срок в часах (0 отключает архив и удаляет ответы)',hours),
+    el('label','Максимальный размер архива, ГБ',cap),el('label','Оставлять свободными, ГБ',reserve),
+    el('small','При превышении лимита удаляются самые старые ответы. Данные аналитики сохраняются.')],
+    'Сохранить',()=>run('storage',{hours:hours.valueAsNumber,cap:cap.valueAsNumber,reserve:reserve.valueAsNumber}));
+}
+function jobEditor(job) {
+  const name=field('text',job?.name||'',{required:true});
+  const enabled=field('checkbox','',{checked:!!job?.enabled});
+  const config=el('textarea');
+  config.rows=10;
+  const templates=state.catalog.templates;
+  const select=el('select');
+  templates.forEach((t,i)=>select.add(new Option(t.name+' · '+t.path,i)));
+  select.onchange=()=>{
+    const t=templates[select.value];
+    if(!t)return;
+    name.value=t.name;
+    config.value=JSON.stringify({origin:t.origin,entries:[{templateId:t.id,values:JSON.parse(t.example),
+      dependencies:Object.fromEntries(t.dependencies.map(id=>[id,{}]))}]},null,2);
+  };
+  const list=el('div');
+  const readers=new Map();
+  function add(rule={time:'09:00',days:[0,1,2,3,4,5,6]}) {
+    const days=['Вс','Пн','Вт','Ср','Чт','Пт','Сб'].map((_,i)=>field('checkbox','',{checked:rule.days.includes(i)}));
+    const time=field('time',rule.time,{required:true});
+    const step=field('number',rule.intervalMinutes||rule.intervalHours*60||'',{min:1,max:1439,placeholder:'Разово'});
+    const end=field('time',rule.endTime||'');
+    const period=field('number',rule.lookbackDays||'',{min:1,max:36600,placeholder:'Из JSON'});
+    const box=el('fieldset',styled('div','row',['Вс','Пн','Вт','Ср','Чт','Пт','Сб'].map((d,i)=>el('label',days[i],d))),
+      styled('div','row',el('label','Начало',time),el('label','Шаг, мин',step),el('label','До',end)),
+      styled('div','row',el('label','Предыдущих дней по вчера включительно',period),
+        button('Убрать',()=>{box.remove();readers.delete(box);})));
+    readers.set(box,()=>({days:days.flatMap((d,i)=>d.checked?[i]:[]),time:time.value,
+      ...(step.value?{intervalMinutes:step.valueAsNumber}:{}),...(end.value?{endTime:end.value}:{}),
+      ...(period.value?{lookbackDays:period.valueAsNumber}:{})}));
+    list.append(box);
+  }
+  if(job) {
+    const schedule=job.schedule;
+    config.value=job.source;
+    if(schedule)[schedule].flat().forEach(add);
+  } else {select.onchange();add();}
+  ask(job?'Настроить выгрузку':'Новая выгрузка',[
+    job?null:el('label','Шаблон запроса',select),el('label','Название',name),
+    el('label','Источники и параметры (JSON)',config),
+    el('small','Замените null в обязательных полях. Для вчерашней даты используйте {"daysFromRun":-1}.'),
+    el('p',enabled,' Включить расписание по времени сервера'),
+    el('small','Для одного запуска оставьте шаг и окончание пустыми. Для повтора раз в два часа укажите 120 минут.'),
+    list,button('Добавить расписание',()=>add())],
+    'Сохранить',()=>{
+      try {
+        const source=config.value.trim();
+        const parsed=JSON.parse(source);
+        if(!parsed?.entries||'schedule' in parsed) throw Error();
+        const schedule=Array.from(readers.values(),get=>get());
+        return run('saveJob',{id:job?.id,revision:job?.revision,name:name.value,enabled:enabled.checked,
+          definition:source.slice(0,-1)+',"schedule":'+JSON.stringify(schedule)+'}'});
+      } catch {notice('Проверьте JSON источников. Расписания указываются отдельно.',true);}
+    });
+}
+function jobsView() {
+  return el('section',styled('div','row',button('Импорт пакета',()=>run('importConfig')),
+    button('Хранение ответов',storageView),button('Новая выгрузка',()=>state.catalog.templates.length?jobEditor():notice('Сначала импортируйте шаблоны.',true),'primary')),
+    el('p','Выгрузки загружают отчёты WB в PostgreSQL. После импорта проверьте параметры и включите расписание. Ход выполнения виден в разделе «Состояние сервера».'),
+    grid(['Название','Расписание','Действия'],state.jobs.map(j=>{
+      const rules=j.schedule;
+      return [j.name,el('div',j.enabled?'Включено':'Выключено',rules?[rules].flat().map(r=>el('small',
+        r.days.map(i=>['Вс','Пн','Вт','Ср','Чт','Пт','Сб'][i]).join(', ')+' · '+r.time+
+        (r.intervalMinutes||r.intervalHours?' каждые '+(r.intervalMinutes||r.intervalHours*60)+' мин до '+(r.endTime||'23:59'):''))):null),
+        el('div',button('Настроить',()=>jobEditor(j)),
+          button('Удалить',()=>ask('Удалить настройку выгрузки?',el('p',j.name+' · история, данные и уже поставленные задания сохранятся.'),'Удалить',()=>run('deleteJob',{id:j.id,revision:j.revision}),true)),
+          button('Запуск',()=>ask('Запустить выгрузку?',el('p',j.name+' · используются даты из параметров источников.'),'В очередь',()=>run('startJob',{id:j.id}))))];
+    })));
+}

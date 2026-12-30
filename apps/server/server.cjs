@@ -145,6 +145,7 @@ async function main() {
   if (action === 'self-test') {
     const { version } = require('./package.json');
     require('./listener.cjs');
+    require('./queue.cjs');
     for (const file of ['schema.sql','grant-runtime.sql','MPApiServer.xml']) fs.accessSync(__dirname+'/'+file);
     console.log(`MP API Server ${version} | Node.js ${process.versions.node} | ${process.platform} ${process.arch} | OK`);
     return;
@@ -172,11 +173,15 @@ async function main() {
     }
     else if (action === 'serve') {
       await pool.query('SELECT 1 FROM mp.devices LIMIT 1');
-      const listener = await require('./listener.cjs').listen(pool,cfg);
+      const stopWorker=await require('./queue.cjs').worker(pool,require('node:path').dirname(process.env.MP_SERVER_CONFIG),{onLost:()=>process.exit(1)});
+      let listener;
+      try {listener=await require('./listener.cjs').listen(pool,cfg);}
+      catch(e) {await stopWorker();throw e;}
       await new Promise(resolve => {
         process.once('SIGINT',resolve);
         process.once('SIGTERM',resolve);
       });
+      await stopWorker();
       await listener.stop();
     } else throw new Error('Команды — self-test, check, migrate, user, devices, approve, revoke, import-funnel, serve.');
   } finally { await pool.end(); }

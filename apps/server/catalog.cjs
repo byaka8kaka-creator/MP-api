@@ -59,7 +59,7 @@ async function plan(db,pack) {
     templates.push([pack.origin,t.id,t.connectionId,json]);
     summary.push((prev?'Обновить':'Добавить')+' · '+t.name+' · '+t.method+' '+t.path);
   }
-  const counts='Подключений с изменениями '+changes.length+' · Новых шаблонов '+(templates.length-updated)+
+  const counts='Выгрузок в пакете '+(pack.jobs?.size??0)+' · Подключений с изменениями '+changes.length+' · Новых шаблонов '+(templates.length-updated)+
     ' · Обновлений '+updated+' · Без изменений '+(pack.templates.size-templates.length);
   return {changes,templates,counts,summary,prior:templates.map(([,id])=>known.get(id)?.revision)};
 }
@@ -75,6 +75,11 @@ async function commit(pool,pack,preview) {
     for (const args of current.templates) await db.query(`INSERT INTO mp.templates(origin,id,connection_id,config)
       VALUES ($1,$2,$3,$4) ON CONFLICT(origin,id) DO UPDATE SET config=excluded.config,
       revision=mp.templates.revision+1,updated_at=now()`,args);
+    for(const job of pack.jobs?.values()??[]) {
+      const definition=stringify({origin:pack.origin,entries:job.entries.map(({templateId,environment,values})=>({templateId,environment,values})),schedule:job.schedule});
+      await db.query('INSERT INTO mp.jobs(id,name,definition) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',
+        [pack.origin+':'+job.id,job.name,definition]);
+    }
     await db.query('COMMIT');
     return current.counts;
   } catch(e) { await db.query('ROLLBACK'); throw e; }
@@ -137,7 +142,7 @@ async function catalog(db) {
     const example=Object.fromEntries(t.parameters.filter(p=>p.reference?.mode!=='all' && (p.required || p.default!==undefined))
       .map(p=>[p.name,p.default??(p.type==='date'?{daysFromRun:-1}:null)]));
     const optional=t.parameters.filter(p=>!p.required && p.reference?.mode!=='all' && p.default===undefined).map(p=>({name:p.name,type:p.type}));
-    const refs=t.parameters.filter(p=>p.reference).map(p=>({key:p.name,filter:p.reference.filter,batch:p.batchSize}));
+    const refs=t.parameters.filter(p=>p.reference).map(p=>({key:p.name,expand:p.reference.expand,encoding:p.encoding,filter:p.reference.filter,batch:p.batchSize}));
     return {optional,refs,safe:t.safeToRetry,example:stringify(example,null,2),origin:row.origin,id:t.id,period:t.period,parameters:t.parameters.map(v=>v.name),
       rows:t.response.rows,name:t.name,folder:t.folder,method:t.method,path:t.path,connection:t.connectionId,endpoint:t.endpointId,
       profile:profile?.id,revision:row.revision,published:t.published,
@@ -175,7 +180,11 @@ async function edit(pool,{origin,id,revision,config},confirm) {
     const changed=Object.keys({...previous,...t}).filter(k=>stringify(previous[k])!==stringify(t[k]));
     const users=[...all.values()].filter(item=>item.parameters.some(p=>p.reference?.templateId===id));
     const removed=previous.parameters.filter(p=>!t.parameters.some(q=>q.name===p.name));
-    const details=['Изменены поля · '+changed.join(', '),'Удалены параметры · '+(removed.map(p=>p.name).join(', ')||'нет'),
+    const jobs=(await db.query('SELECT name,definition FROM mp.jobs')).rows.filter(j=>{
+      const def=parseJson(j.definition);
+      return def.origin===origin&&def.entries.some(e=>e.templateId===id);
+    });
+    const details=['Выгрузки · '+(jobs.map(j=>j.name).join(', ')||'нет'),'Изменены поля · '+changed.join(', '),'Удалены параметры · '+(removed.map(p=>p.name).join(', ')||'нет'),
       'Зависят от шаблона · '+(users.map(u=>u.name).join(', ')||'нет')].join('\n');
     if (!changed.length || !await confirm(details)) {
       await db.query('ROLLBACK');

@@ -49,7 +49,7 @@ async function persist(pool,{source,generated,rows,filename,checksum},beforeComm
   const db = await pool.connect();
   try {
     await db.query('BEGIN');
-    await db.query('LOCK TABLE mp.imports IN SHARE ROW EXCLUSIVE MODE');
+    await db.query('SELECT pg_advisory_xact_lock(209022,8)');
     const result = await db.query(`INSERT INTO mp.imports(generated_at,checksum,row_count,source,filename)
       VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING id`,
       [generated,checksum,rows.length,source,filename]);

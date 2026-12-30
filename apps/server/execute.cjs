@@ -21,7 +21,7 @@ function destination(url,method) {
   const kind=reports.get(url.host+url.pathname);
   demand(url.protocol==='https:' && hosts.has(url.host) &&
     (method==='GET'||(method==='POST' && ['wb','fbs','funnel'].includes(kind))),
-    'Этот адрес или метод не поддерживается для чтения в версии 0.6.');
+    'Этот адрес или метод не поддерживается для чтения в версии 0.7.');
   return kind;
 }
 
@@ -61,7 +61,7 @@ function sampleOf(raw,credentials) {
   for (const token of Object.values(credentials)) text=text.replaceAll(token,'[скрыто]');
   return text.length>262144?text.slice(0,262144)+'… [фрагмент]':text;
 }
-async function execute(pool,folder,input,{fetcher=globalThis.fetch,signal,progress=()=>{},scheduler=limiter}={}) {
+async function execute(pool,folder,input,{fetcher=globalThis.fetch,signal,progress=()=>{},scheduler=limiter,queueId,snapshot,runDay,archive}={}) {
   const db=await pool.connect();
   let locked=false,job,requests=0,status=null,bytes=0;
   try {
@@ -70,18 +70,18 @@ async function execute(pool,folder,input,{fetcher=globalThis.fetch,signal,progre
     const {id,origin,preview,maxAttempts=3,delaySeconds=20}=input;
     demand(Number.isInteger(maxAttempts)&&maxAttempts>=1&&maxAttempts<=6&&Number.isInteger(delaySeconds)&&delaySeconds>=1&&delaySeconds<=600,'Проверьте число попыток и интервал.');
     let accumulated=0;
-    const templates=new Map((await db.query(`SELECT t.config,t.revision,c.config AS connection FROM mp.templates t
-      JOIN mp.connections c ON c.id=t.connection_id WHERE origin=$1`,[origin])).rows.map(r=>{
+    const templates=new Map((snapshot??(await db.query(`SELECT t.config,t.revision,c.config AS connection FROM mp.templates t
+      JOIN mp.connections c ON c.id=t.connection_id WHERE origin=$1`,[origin])).rows).map(r=>{
       const template=parseJson(r.config);
       return [template.id,{template,connection:r.connection,revision:r.revision,environment:'production'}];
     }));
     const root=templates.get(id);
     demand(root && typeof preview==='boolean' && root.revision===input.revision,'Обновите список шаблонов.');
     await db.query("UPDATE mp.api_runs SET finished=now(),message='Прервано' WHERE finished IS NULL");
-    job=(await db.query(`INSERT INTO mp.api_runs(template,preview,message) VALUES ($1,$2,'Выполняется') RETURNING id,started`,
-      [root.template.name,preview])).rows[0];
+    job=(await db.query(`INSERT INTO mp.api_runs(template,preview,message,queue_id) VALUES ($1,$2,'Выполняется',$3) RETURNING id,started`,
+      [root.template.name,preview,queueId])).rows[0];
     // The desktop resolver also uses the host time zone for relative datetimes.
-    const day=job.started;
+    const day=runDay??job.started;
     let params,inputs;
     try { params=parseJson(input.params); inputs=parseJson(input.dependencies||'{}'); }
     catch { throw new InputError('Проверьте синтаксис JSON.'); }
@@ -134,6 +134,11 @@ async function execute(pool,folder,input,{fetcher=globalThis.fetch,signal,progre
           const http=await receive(source,part,position,credentials,{
             signal,limiter:scheduler,maxAttempts,rateDelay:(h,n)=>rateDelay(h,n,delaySeconds),
             wait:(ms,s)=>wait(ms,undefined,{signal:s}),
+            errorBytes:1024*1024,
+            onRaw:archive?async raw=>{
+              const flag=await archive(job.id,requests,raw,credentials);
+              await db.query('UPDATE mp.api_attempts SET archive=$3 WHERE run_id=$1 AND seq=$2',[job.id,requests,flag]);
+            }:undefined,
             onWait:ms=>progress({until:Date.now()+ms,label:retry||'Ожидание лимита'}),
             onRetry:async(ms,n)=>{
               retry=(status?'HTTP '+status:'Сеть')+' · попытка '+(n+1)+' из '+maxAttempts;
@@ -165,7 +170,7 @@ async function execute(pool,folder,input,{fetcher=globalThis.fetch,signal,progre
           demand(bytes<=128*1024*1024,'Ответы превысили 128 МБ. Уменьшите период.');
           const rows=responseRows(t.response,http.payload,http.status,part);
           accumulated+=rows.length;
-          const sample=batch===1&&page===0&&(kind || t.path==='/adv/v1/promotion/count')
+          const sample=!archive&&batch===1&&page===0&&(kind || t.path==='/adv/v1/promotion/count')
             ?sampleOf(http.raw,credentials):null;
           await db.query('UPDATE mp.api_attempts SET received=$3,sample=$4 WHERE run_id=$1 AND seq=$2',
             [job.id,requests,rows.length,sample]);

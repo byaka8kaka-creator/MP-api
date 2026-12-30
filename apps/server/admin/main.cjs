@@ -25,18 +25,24 @@ async function open() {
   win.removeMenu();
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
   win.webContents.on('will-navigate',e=>e.preventDefault());
-  let picked,active;
-  win.on('close',event=>{
-    if (active) {
-      event.preventDefault();
-      dialog.showMessageBox(win,{message:'Дождитесь окончания запроса или остановите его перед выходом.'});
-    }
-  });
+  let picked;
   ipcMain.handle('admin',async (event,action,data)=>{
     if (event.sender!==win.webContents || event.senderFrame!==win.webContents.mainFrame || event.senderFrame.url!==url) return {error:'Доступ закрыт.'};
     try {
       if (action==='attempts') return {result:(await pool.query(
-        'SELECT seq,path,batch,page,attempt,status,network,elapsed_ms,received,retry_ms,advert_ids,sample IS NOT NULL AS available FROM mp.api_attempts WHERE run_id=$1 ORDER BY seq',[data.id])).rows};
+        "SELECT seq,path,batch,page,attempt,status,network,elapsed_ms,received,retry_ms,advert_ids,archive,(sample IS NOT NULL OR archive='saved') AS available FROM mp.api_attempts WHERE run_id=$1 ORDER BY seq",[data.id])).rows};
+      if (action==='archived') {
+        try {
+          const {hours}=(await pool.query('SELECT hours FROM mp.storage')).rows[0];
+          const raw=await require('../archive.cjs').read(path.dirname(adminFile),data.id,data.seq,hours);
+          if(data.download) {
+            const target=await dialog.showSaveDialog(win,{defaultPath:'response-'+Number(data.id)+'-'+Number(data.seq)+'.json'});
+            if(!target.canceled) await fs.promises.writeFile(target.filePath,raw);
+            return {};
+          }
+          return {result:raw.length>2000000?raw.slice(0,2000000)+'… Скачайте полный ответ':raw};
+        }catch{return {error:'Срок хранения истёк или файл недоступен.'};}
+      }
       if (action==='sample') return {result:(await pool.query(
         'SELECT sample FROM mp.api_attempts WHERE run_id=$1 AND seq=$2',[data.id,data.seq])).rows[0]?.sample};
       if (action==='importRows') return {result:(await pool.query(
@@ -46,17 +52,8 @@ async function open() {
       if (action==='edit') return {result:await require('../catalog.cjs').edit(pool,data,async detail=>
         (await dialog.showMessageBox(win,{type:'question',message:'Сохранить новую редакцию?',detail,
           buttons:['Отмена','Сохранить'],defaultId:0,cancelId:0})).response===1)};
-      if (action==='stop') { active?.abort(); return {}; }
-      if (action==='execute') {
-        if (active) return {error:'Уже выполняется запрос.'};
-        active=new AbortController();
-        try {
-          const result=await require('../execute.cjs').execute(pool,path.dirname(adminFile),data,{
-            signal:active.signal,progress:message=>win.webContents.send('progress',message)
-          });
-          return {result};
-        } finally { active=null; }
-      }
+      if(['deleteJob','saveJob','startJob','execute','stop','storage'].includes(action))
+        return {result:await require('../queue.cjs').action(pool,action,data)};
       if (['checkKey','saveKey','clearKey'].includes(action)) {
         return {result:await require('../catalog.cjs').credential(pool,path.dirname(adminFile),action,data)};
       }
@@ -71,9 +68,9 @@ async function open() {
           pack=api.unpack(fs.readFileSync(filePaths[0],'utf8'));
         }
         const preview=await api.plan(pool,pack);
-        if (!preview.changes.length && !preview.templates.length) return {result:preview.counts};
+        if (!pack.jobs?.size && !preview.changes.length && !preview.templates.length) return {result:preview.counts};
         const confirmation=await dialog.showMessageBox(win,{type:'question',message:preview.counts,
-          detail:['Только подключения и шаблоны. Изменённые версии заменят прежние. Задания не запускаются.',
+          detail:['Новые выгрузки отключены. Существующие выгрузки пропускаются. Шаблоны обновляются. Обработки и Excel не переносятся.',
             ...preview.summary.slice(0,10),preview.summary.length>10?'Ещё '+(preview.summary.length-10)+' записей':''].join('\n'),
           buttons:['Отмена','Применить'],defaultId:0,cancelId:0});
         return {result:confirmation.response?await api.commit(pool,pack,preview):'Импорт отменён.'};
@@ -104,7 +101,7 @@ async function open() {
       return { result };
     } catch (e) {
       if (action==='edit') return {error:e.code?'Проверьте схему базы и права.':e.message.slice(0,250)};
-      if (action==='execute') {
+      if (['deleteJob','saveJob','startJob','execute','stop','storage'].includes(action)) {
         const {InputError}=require(require('../catalog.cjs').core+'/json.cjs');
         return {error:e instanceof InputError?e.message:'Проверьте подключение к базе и журнал API.'};
       }

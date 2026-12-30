@@ -265,8 +265,15 @@ test('server executes daily pages and dependent ad requests with no partial writ
       pagination:{type:'offset',target:'body',parameter:'offset',initial:0,sizeParameter:'limit',end:'short'},
       period:{from:'dateFrom',to:'dateTo',daysPerRequest:1}}
   ];
+  config.jobs=[{id:'sales',name:'Daily',format:'xlsx',entries:[{templateId:'daily',
+    values:{dateFrom:{daysFromRun:-1},dateTo:{daysFromRun:-1}}}],schedule:{days:[1],time:'09:00'}}];
   const pack=api.unpack(JSON.stringify(config));
   await api.commit(pool,pack,await api.plan(pool,pack));
+  await api.commit(pool,pack,await api.plan(pool,pack));
+  const jobs=(await pool.query('SELECT * FROM mp.jobs')).rows;
+  assert.equal(jobs.length,1);
+  assert.equal(jobs[0].enabled,false);
+  assert.equal(JSON.parse(jobs[0].definition).schedule.time,'09:00');
   for (const ep of ['analytics','adv']) await api.credential(pool,dir,'saveKey',{ids:['wildberries',ep,'default'],values:['test-token']});
   const input={id:'daily',revision:1,origin:config.origin,preview:true,params:'{"dateFrom":"2026-10-01","dateTo":"2026-10-02"}'};
   const calls=[];
@@ -314,4 +321,63 @@ test('server executes daily pages and dependent ad requests with no partial writ
   assert.doesNotMatch(JSON.stringify(attempts),/test-token/);
   assert.equal(await total(),initial+2);
   assert.doesNotMatch(JSON.stringify((await pool.query('select * from mp.api_runs')).rows),/test-token/);
+});
+
+test('minute intervals, inclusive end and exclusive cursor',()=>{
+  const {slots}=require('./queue.cjs');
+  const at=m=>+new Date(2026,1,1,9,m);
+  assert.deepEqual(slots({time:'09:00',days:[0],endTime:'09:45',intervalMinutes:15},at(0),at(60)),[at(15),at(30),at(45)]);
+});
+
+test('server queue, schedule overlap, worker and temporary responses',{skip:!dbName},async t=>{
+  assert.match(dbName,/^mp_test_[a-z0-9_]+$/);
+  const api=require('./catalog.cjs');
+  const {action,worker,schedule}=require('./queue.cjs');
+  const {read,archive}=require('./archive.cjs');
+  const pool=new Pool({database:dbName});
+  t.after(()=>pool.end());
+  const dir=await fs.mkdtemp(require('node:path').join(require('node:os').tmpdir(),'mp-worker-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const role=(await pool.query("SELECT 1 FROM pg_roles WHERE rolname='mp_runtime'")).rowCount;
+  if(role) await pool.query(await fs.readFile('grant-runtime.sql','utf8'));
+  const runtime=new Pool({database:dbName,options:role?'-c role=mp_runtime':''});
+  t.after(()=>runtime.end());
+  await pool.query('DELETE FROM mp.credentials; UPDATE mp.storage SET reserve=0');
+  await api.credential(pool,dir,'saveKey',{ids:['wildberries','analytics','default'],values:['test-token']});
+  const values={dateFrom:'2026-10-01',dateTo:'2026-10-01'};
+  const rule={days:[0,1,2,3,4,5,6],time:'00:00',intervalMinutes:1};
+  const data={id:'test',name:'test',enabled:true,definition:JSON.stringify({origin:'office06',
+    entries:[{templateId:'daily',values}],schedule:[rule,{...rule,intervalMinutes:2}]})};
+  await action(pool,'saveJob',data);
+  await assert.rejects(action(pool,'saveJob',data));
+  await pool.query("UPDATE mp.jobs SET cursor_at=now()-interval '5 minutes' WHERE id='test'");
+  const now=new Date(); now.setHours(now.getHours()-1,10,0,0);
+  await pool.query("UPDATE mp.jobs SET cursor_at=$1 WHERE id='test'",[new Date(+now-300000)]);
+  await schedule(runtime,+now);
+  const due=(await pool.query("SELECT * FROM mp.queue WHERE job_id='test'")).rows;
+  assert.equal(due.length,5);
+  assert.equal(due.filter(r=>r.state==='queued').length,1);
+  await action(pool,'stop',{id:due.find(r=>r.state==='queued').id});
+  await pool.query('UPDATE mp.jobs SET enabled=false');
+  await action(pool,'execute',{origin:'office06',id:'daily',revision:1,params:JSON.stringify(values),preview:false});
+  const stop=await worker(runtime,dir,{fetcher:async(_,opts)=>{
+    const {selectedPeriod:period,offset}=JSON.parse(opts.body);
+    return Response.json({data:{products:offset?[]:[{product:{nmId:886,vendorCode:'5657778'},
+      statistic:{selected:{period,orderCount:1,buyoutCount:0,cancelCount:0}}}]}});
+  }});
+  try {
+    let q;
+    for(let i=0;i<100;i++){
+      q=(await pool.query('SELECT * FROM mp.queue ORDER BY id DESC LIMIT 1')).rows[0];
+      if(q.finished)break;
+      await new Promise(resolve=>setTimeout(resolve,100));
+    }
+    assert.equal(q.state,'done',q.progress);
+    const run=(await pool.query('SELECT id FROM mp.api_runs WHERE queue_id=$1',[q.id])).rows[0];
+    assert.deepEqual(JSON.parse(await read(dir,run.id,2,48)),{data:{products:[]}});
+    assert.equal((await pool.query('SELECT 1 FROM mp.funnel_versions WHERE nm_id=886')).rowCount,1);
+    await pool.query('UPDATE mp.storage SET hours=0');
+    await archive(runtime,dir).tick();
+    await assert.rejects(read(dir,run.id,1,48));
+  } finally {await stop();}
 });
