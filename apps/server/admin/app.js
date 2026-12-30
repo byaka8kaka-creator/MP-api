@@ -192,7 +192,7 @@ function reports() {
     el('p','Выбирайте исходные книги с одним листом. Перед записью проверьте сводку. Цены и остатки сохраняются на момент формирования.'),styled('div','row',choose,inspect),
     el('p','Проверка охватывает общий период от первой до последней даты данных. Для снимков используется время Москвы. Наличие строк не гарантирует полноту дня.'),gaps),
     el('section',el('h2','Последние 100 импортов'),grid(['Источник','Файл','Сформирован','Загружен','Строк'],
-    state.history.map(r=>[sources[r.source],r.filename,time(r.generated_at),time(r.received_at),r.row_count])))];
+    state.history.map(r=>[sources[r.source],el('div',r.filename,button('Строки',()=>inspectImport(r))),time(r.generated_at),time(r.received_at),r.row_count])))];
 }
 function connections() {
   const {configs,keys}=state.catalog;
@@ -235,14 +235,100 @@ function connections() {
   }
   return result;
 }
+function view(title,...items) {
+  const box=$('dialog');
+  box.replaceChildren(el('h2',title),...items,button('Закрыть',()=>box.close()));
+  box.showModal();
+}
+async function inspectImport(r) {
+  const {result,error}=await window.panel.invoke('importRows',{id:r.id,source:r.source});
+  if(error) return notice(error,true);
+  view('Первые 100 строк · '+r.filename,el('pre',JSON.stringify(result,null,2)));
+}
+async function inspectRun(id) {
+  const {result,error}=await window.panel.invoke('attempts',{id});
+  if(error) return notice(error,true);
+  const sent=result.flatMap(r=>r.advert_ids||[]);
+  const preview=el('pre');
+  const summary=el('div');
+  const show=async r=>{
+    const {result:raw,error}=await window.panel.invoke('sample',{id,seq:r.seq});
+    preview.textContent=error||raw||'Фрагмент недоступен';
+    try {
+      const body=JSON.parse(raw);
+      preview.textContent=JSON.stringify(body,null,2);
+      if (r.path==='/adv/v1/promotion/count' && Array.isArray(body.adverts)) {
+        const eligible=new Set(body.adverts.filter(g=>[7,9,11].includes(g.status))
+          .flatMap(g=>g.advert_list.map(v=>String(v.advertId))));
+        const actual=new Set(sent);
+        const extra=[...actual].filter(x=>!eligible.has(x));
+        const missing=[...eligible].filter(x=>!actual.has(x));
+        summary.replaceChildren(el('p','Сверка первой страницы справочника по статусам 7, 9, 11 · допустимо '+eligible.size+
+          ' · отправлено уникальных '+actual.size),
+          el('p','Вне списка · '+(extra.join(', ')||'нет')),
+          el('p','Не отправлены · '+(missing.join(', ')||'нет')),
+          el('small','Проверяйте на завершённой полной загрузке с этим фильтром и одностраничным справочником. При тесте отправляется только первая часть.'));
+      }
+    } catch { /* Truncated previews remain plain text. */ }
+  };
+  view('Запуск № '+id,summary,
+    result.length?grid(['Запрос','Часть / стр.','Попытка','HTTP / мс','Строк','Пауза','ID кампаний'],result.map(r=>[
+      el('div',r.path,r.available?button('Ответ',()=>show(r)):null),r.batch+' / '+r.page,r.attempt,
+      (r.network||r.status||'—')+' / '+(r.elapsed_ms??'—'),r.received,r.retry_ms?Math.ceil(r.retry_ms/1000)+' с':'—',
+      r.advert_ids?el('details',el('summary',r.advert_ids.length+' ID'),el('p',r.advert_ids.join(', '))):'—'
+    ])):el('p','Подробности доступны для новых запусков 0.6.1 с HTTP-запросами.'),preview);
+  const first=result.find(r=>r.available&&r.path==='/adv/v1/promotion/count')||result.find(r=>r.available);
+  if(first) await show(first);
+}
+async function editTemplate(t) {
+  const {result,error}=await window.panel.invoke('revisions',{id:t.id,origin:t.origin});
+  if(error||result?.[0]?.revision!==t.revision) return notice(error||'Обновите список.',true);
+  const select=el('select'),editor=el('textarea');
+  editor.rows=17;
+  editor.spellcheck=false;
+  result.forEach((v,i)=>select.add(new Option('Редакция '+v.revision+(i?'':' · текущая'),i)));
+  select.onchange=()=>{editor.value=result[select.selectedIndex].config;};
+  select.onchange();
+  ask('Редактор · '+t.name,[el('label','Основа новой редакции',select),
+    el('small','Выбор заменяет текст в редакторе. Для восстановления выберите старую версию и сохраните её как новую.'),
+    el('details',el('summary','Сравнить с текущей'),el('pre',result[0].config)),
+    el('label','Настройки JSON',editor)],'Проверить и сохранить',()=>run('edit',{
+      origin:t.origin,id:t.id,revision:t.revision,config:editor.value
+    }));
+}
+let countdown;
 window.panel.progress(message=>{
+  clearInterval(countdown);
   const label=$('#requestProgress');
-  if (label) label.textContent=message;
+  if (!label) return;
+  if (typeof message==='string') {label.textContent=message;return;}
+  const tick=()=>{
+    const seconds=Math.max(0,Math.ceil((message.until-Date.now())/1000));
+    label.textContent=message.label+' · '+seconds+' с';
+    if (!seconds) clearInterval(countdown);
+  };
+  countdown=setInterval(tick,250);
+  tick();
 });
 function launch(t) {
   const values=el('textarea');
   values.rows=6;
   values.value=t.example;
+  const attempts=el('input'),delay=el('input');
+  Object.assign(attempts,{type:'number',min:1,max:6,value:3,required:true});
+  Object.assign(delay,{type:'number',min:1,max:600,value:20,required:true});
+  const extras=(t.optional||[]).map(p=>button('+ '+p.name+' ('+p.type+')',()=>{
+    if(busy) return;
+    try {
+      JSON.parse(values.value);
+      const raw=values.value.trim();
+      if(!raw.startsWith('{')||Object.hasOwn(JSON.parse(raw),p.name)) return;
+      values.value=raw.slice(0,-1).trimEnd()+(Object.keys(JSON.parse(raw)).length?',':'')+'\n  '+JSON.stringify(p.name)+': null\n}';
+      values.focus();
+      values.select();
+      values.setSelectionRange(values.value.length-6,values.value.length-2);
+    } catch {notice('Сначала исправьте JSON.',true);}
+  }));
   const deps=el('textarea');
   deps.rows=4;
   deps.value=JSON.stringify(Object.fromEntries(t.dependencies.map(id=>[id,{}])),null,2);
@@ -260,6 +346,10 @@ function launch(t) {
   ask('Запуск · '+t.name,[
     el('p',t.method+' '+connection.endpoints.find(e=>e.id===t.endpoint).url.replace(/\/$/,'')+t.path),
     el('label','Режим',mode),
+    el('p','Безопасно повторять · '+(t.safe?'да':'нет, одна попытка')),
+    el('details',el('summary','Повторы для безопасных запросов и справочников'),
+      el('label','Попыток всего (1–6)',attempts),el('label','Пауза при 429 без подсказки API, с',delay)),
+    extras.length?el('details',el('summary','Необязательные параметры'),...extras):null,
     el('label','Параметры запроса (JSON)',values),
     el('small','Заполните обязательные поля вместо null. Даты в формате ГГГГ-ММ-ДД. Относительные даты рассчитываются по времени сервера.'),
     t.dependencies.length?el('label','Параметры справочников по ID (JSON)',deps):null,
@@ -272,8 +362,9 @@ function launch(t) {
     label.textContent='Подготовка…';
     mode.disabled=values.disabled=deps.disabled=true;
     try {
-      await run('execute',{id:t.id,origin:t.origin,revision:t.revision,preview,params:values.value,dependencies:deps.value});
+      await run('execute',{id:t.id,origin:t.origin,revision:t.revision,preview,maxAttempts:attempts.valueAsNumber,delaySeconds:delay.valueAsNumber,params:values.value,dependencies:deps.value});
     } finally {
+      clearInterval(countdown);
       mode.disabled=values.disabled=deps.disabled=false;
       stop.hidden=true;
       label.textContent='';
@@ -283,7 +374,7 @@ function launch(t) {
 function apiLog() {
   return el('section',el('h2','Последние 100 запусков'),
     grid(['Начало','Шаблон','Запросов','Последний HTTP','Результат'],state.runs.map(r=>[
-      time(r.started),el('div',r.template,el('small',r.preview?'Тест':'Загрузка')),r.requests,r.status,
+      el('div',time(r.started),button('Подробнее № '+r.id,()=>inspectRun(r.id))),el('div',r.template,el('small',r.preview?'Тест':'Загрузка')),r.requests,r.status,
       el('div',r.message,r.finished?el('small',time(r.finished)):null)
     ])));
 }
@@ -304,12 +395,14 @@ function templates() {
         const ready=keys.some(k=>k.connection_id===c.id && k.endpoint===t.endpoint && k.profile===t.profile);
         return [el('div',el('small',t.folder),t.name,el('small','Редакция '+t.revision),
             el('details',el('summary','Состав'),el('p','Источник '+t.origin),el('p','ID '+t.id),
+              el('p','Безопасные повторы · '+(t.safe?'да':'нет')),
+              ...(t.refs||[]).map(r=>el('p',r.key+' · фильтр '+JSON.stringify(r.filter??'нет')+' · размер части '+(r.batch??'не задан'))),
               el('p','Параметры · '+(t.parameters.join(', ')||'нет')),
               el('p','Путь к строкам · '+(t.rows||'корень')),
               t.period?.daysPerRequest?el('p','Дней на запрос · '+t.period.daysPerRequest):null)),
           el('div',t.method+' '+t.path,el('small',t.dependencies.length?'Зависит от '+t.dependencies.join(', '):'')),
           el('div',t.endpoint,el('small',t.profile??'Без профиля')),
-          el('div',t.published?'Опубликован на ПК':'Черновик',el('small',!t.profile?'':ready?'Ключ записан':'Нет ключа'),button('Запуск',()=>launch(t)))];
+          el('div',t.published?'Опубликован на ПК':'Черновик',el('small',!t.profile?'':ready?'Ключ записан':'Нет ключа'),button('Запуск',()=>launch(t)),button('Редакции',()=>editTemplate(t)))];
       }))));
     }
     if (!list.childElementCount) list.append(el('p','Шаблоны не найдены.'));

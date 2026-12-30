@@ -52,13 +52,24 @@ function normalize(kind,records,template) {
   return parseReport(sheet,kind);
 }
 
+function rateDelay(headers,attempt,seconds) {
+  const hint=Number(headers?.get('x-ratelimit-retry'));
+  return 1000*(hint>0 && hint<=86400?hint:Math.min(3600,seconds*2**(attempt-1)));
+}
+function sampleOf(raw,credentials) {
+  let text=raw;
+  for (const token of Object.values(credentials)) text=text.replaceAll(token,'[скрыто]');
+  return text.length>262144?text.slice(0,262144)+'… [фрагмент]':text;
+}
 async function execute(pool,folder,input,{fetcher=globalThis.fetch,signal,progress=()=>{},scheduler=limiter}={}) {
   const db=await pool.connect();
   let locked=false,job,requests=0,status=null,bytes=0;
   try {
     locked=(await db.query('SELECT pg_try_advisory_lock(209022,6) AS ok')).rows[0].ok;
     demand(locked,'На сервере уже выполняется запрос.');
-    const {id,origin,preview}=input;
+    const {id,origin,preview,maxAttempts=3,delaySeconds=20}=input;
+    demand(Number.isInteger(maxAttempts)&&maxAttempts>=1&&maxAttempts<=6&&Number.isInteger(delaySeconds)&&delaySeconds>=1&&delaySeconds<=600,'Проверьте число попыток и интервал.');
+    let accumulated=0;
     const templates=new Map((await db.query(`SELECT t.config,t.revision,c.config AS connection FROM mp.templates t
       JOIN mp.connections c ON c.id=t.connection_id WHERE origin=$1`,[origin])).rows.map(r=>{
       const template=parseJson(r.config);
@@ -110,32 +121,54 @@ async function execute(pool,folder,input,{fetcher=globalThis.fetch,signal,progre
       const records=[];
       const pagination=t.pagination;
       const testing=preview && key===id;
+      let batch=0;
       for (const part of batches(source,inputValues(t,resolved))) {
+        batch++;
         let position=initialPosition(pagination),count=0;
         const seen=new Set();
         for (let page=0;position;page++) {
           signal?.throwIfAborted();
           demand(page<(pagination.maxPages??1)&&!seen.has(stringify(position)),'Курсор повторился или превышен лимит страниц.');
           seen.add(stringify(position));
+          let retry='',attemptNo;
           const http=await receive(source,part,position,credentials,{
-            signal,limiter:scheduler,wait:(ms,s)=>wait(ms,undefined,{signal:s}),
-            onWait:ms=>progress('Ожидание лимита · '+Math.ceil(ms/1000)+' с'),
-            onRetry:()=>{},onNetworkError:()=>{},
-            onRequest:async()=>{
+            signal,limiter:scheduler,maxAttempts,rateDelay:(h,n)=>rateDelay(h,n,delaySeconds),
+            wait:(ms,s)=>wait(ms,undefined,{signal:s}),
+            onWait:ms=>progress({until:Date.now()+ms,label:retry||'Ожидание лимита'}),
+            onRetry:async(ms,n)=>{
+              retry=(status?'HTTP '+status:'Сеть')+' · попытка '+(n+1)+' из '+maxAttempts;
+              await db.query('UPDATE mp.api_attempts SET retry_ms=$3 WHERE run_id=$1 AND seq=$2',[job.id,requests,ms]);
+            },
+            onNetworkError:(_,ms,code)=>db.query('UPDATE mp.api_attempts SET network=$3,elapsed_ms=$4 WHERE run_id=$1 AND seq=$2',[job.id,requests,code,ms]),
+            onRequest:async n=>{
               demand(requests<10000,'Превышено 10 000 запросов.');
-              progress(t.name+' · запрос '+(++requests));
+              attemptNo=n;
+              status=null;
+              progress(t.name+' · запрос '+(++requests)+' · часть '+batch+' · стр. '+(page+1)+' · строк '+accumulated+' · попытка '+n);
               await db.query('UPDATE mp.api_runs SET requests=$2 WHERE id=$1',[job.id,requests]);
             },
-            onResponse:code=>{status=code;},
-            fetcher:(url,opts)=>{
+            onResponse:(code,_,ms)=>{
+              status=code;
+              return db.query('UPDATE mp.api_attempts SET status=$3,elapsed_ms=$4 WHERE run_id=$1 AND seq=$2',[job.id,requests,code,ms]);
+            },
+            fetcher:async(url,opts)=>{
               destination(url,opts.method);
               if(url.origin!==base.origin || (kind && url.pathname!==t.path)) throw Error('Address changed');
+              const ids=kind==='ads'?url.searchParams.getAll('advertIds').flatMap(s=>s.split(',')):null;
+              if(ids && (!ids.length || ids.length>50 || ids.some(v=>!/^\d+$/.test(v)))) throw new InputError('Проверьте advertIds. Требуется от 1 до 50 ID.');
+              await db.query(`INSERT INTO mp.api_attempts(run_id,seq,path,batch,page,attempt,advert_ids)
+                VALUES($1,$2,$3,$4,$5,$6,$7)`,[job.id,requests,t.path,batch,page+1,attemptNo,ids]);
               return fetcher(url,opts);
             }
           });
           bytes+=Buffer.byteLength(http.raw);
           demand(bytes<=128*1024*1024,'Ответы превысили 128 МБ. Уменьшите период.');
           const rows=responseRows(t.response,http.payload,http.status,part);
+          accumulated+=rows.length;
+          const sample=batch===1&&page===0&&(kind || t.path==='/adv/v1/promotion/count')
+            ?sampleOf(http.raw,credentials):null;
+          await db.query('UPDATE mp.api_attempts SET received=$3,sample=$4 WHERE run_id=$1 AND seq=$2',
+            [job.id,requests,rows.length,sample]);
           count+=rows.length;
           for (const row of rows) records.push(row);
           if (testing) break;
@@ -183,4 +216,4 @@ async function execute(pool,folder,input,{fetcher=globalThis.fetch,signal,progre
     finally { db.release(); }
   }
 }
-module.exports={execute,normalize,destination};
+module.exports={rateDelay,execute,normalize,destination};

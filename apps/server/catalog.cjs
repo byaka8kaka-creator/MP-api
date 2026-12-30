@@ -48,7 +48,7 @@ async function plan(db,pack) {
     summary.push(c.name+' · '+c.account+' · '+c.endpoints.map(e=>e.url).join(', '));
     if (!old) existing.push(c);
   }
-  const known=new Map((await db.query('SELECT id,config,connection_id FROM mp.templates WHERE origin=$1',[pack.origin])).rows.map(r=>[r.id,r]));
+  const known=new Map((await db.query('SELECT id,config,connection_id,revision FROM mp.templates WHERE origin=$1',[pack.origin])).rows.map(r=>[r.id,r]));
   let updated=0;
   for (const t of pack.templates.values()) {
     const prev=known.get(t.id);
@@ -61,7 +61,7 @@ async function plan(db,pack) {
   }
   const counts='Подключений с изменениями '+changes.length+' · Новых шаблонов '+(templates.length-updated)+
     ' · Обновлений '+updated+' · Без изменений '+(pack.templates.size-templates.length);
-  return {changes,templates,counts,summary};
+  return {changes,templates,counts,summary,prior:templates.map(([,id])=>known.get(id)?.revision)};
 }
 async function commit(pool,pack,preview) {
   const db=await pool.connect();
@@ -136,7 +136,9 @@ async function catalog(db) {
     const {profile}=profileFor({connection,template:t,environment:'production'});
     const example=Object.fromEntries(t.parameters.filter(p=>p.reference?.mode!=='all' && (p.required || p.default!==undefined))
       .map(p=>[p.name,p.default??(p.type==='date'?{daysFromRun:-1}:null)]));
-    return {example:stringify(example,null,2),origin:row.origin,id:t.id,period:t.period,parameters:t.parameters.map(v=>v.name),
+    const optional=t.parameters.filter(p=>!p.required && p.reference?.mode!=='all' && p.default===undefined).map(p=>({name:p.name,type:p.type}));
+    const refs=t.parameters.filter(p=>p.reference).map(p=>({key:p.name,filter:p.reference.filter,batch:p.batchSize}));
+    return {optional,refs,safe:t.safeToRetry,example:stringify(example,null,2),origin:row.origin,id:t.id,period:t.period,parameters:t.parameters.map(v=>v.name),
       rows:t.response.rows,name:t.name,folder:t.folder,method:t.method,path:t.path,connection:t.connectionId,endpoint:t.endpointId,
       profile:profile?.id,revision:row.revision,published:t.published,
       dependencies:t.parameters.flatMap(p=>p.reference?[p.reference.templateId]:[])};
@@ -148,3 +150,45 @@ async function loadKey(db,folder,ids) {
   return unseal(key(folder),ids,row.sealed);
 }
 module.exports={core,loadKey,catalog,credential,unpack,preset,plan,commit};
+
+async function revisions(db,{origin,id}) {
+  const versions=(await db.query(`SELECT revision,config FROM mp.templates WHERE origin=$1 AND id=$2
+    UNION ALL SELECT revision,config FROM mp.template_history WHERE origin=$1 AND id=$2 ORDER BY revision DESC`,[origin,id])).rows;
+  return versions.map(v=>({revision:v.revision,config:stringify(parseJson(v.config),null,2)}));
+}
+async function edit(pool,{origin,id,revision,config},confirm) {
+  const db=await pool.connect();
+  try {
+    await db.query('BEGIN');
+    const {rows}=await db.query('SELECT id,config,revision,connection_id FROM mp.templates WHERE origin=$1',[origin]);
+    const old=rows.find(r=>r.id===id);
+    if (!old||old.revision!==revision) throw Error('Обновите список шаблонов.');
+    const connection=(await db.query('SELECT config FROM mp.connections WHERE id=$1',[old.connection_id])).rows[0].config;
+    const {validateTemplate,validateGraph,demand}=require(path.join(core,'model.cjs'));
+    const raw=parseJson(config);
+    demand(raw.id===id&&raw.connectionId===connection.id,'Нельзя менять ID и подключение.');
+    const t={...validateTemplate(raw,connection),published:raw.published===true};
+    const all=new Map(rows.map(r=>[r.id,parseJson(r.config)]));
+    const previous=all.get(id);
+    all.set(id,t);
+    for(const item of all.values()) validateGraph(item,all);
+    const changed=Object.keys({...previous,...t}).filter(k=>stringify(previous[k])!==stringify(t[k]));
+    const users=[...all.values()].filter(item=>item.parameters.some(p=>p.reference?.templateId===id));
+    const removed=previous.parameters.filter(p=>!t.parameters.some(q=>q.name===p.name));
+    const details=['Изменены поля · '+changed.join(', '),'Удалены параметры · '+(removed.map(p=>p.name).join(', ')||'нет'),
+      'Зависят от шаблона · '+(users.map(u=>u.name).join(', ')||'нет')].join('\n');
+    if (!changed.length || !await confirm(details)) {
+      await db.query('ROLLBACK');
+      return changed.length?'Изменения отменены.':'Нет изменений.';
+    }
+    await db.query('LOCK TABLE mp.templates IN SHARE ROW EXCLUSIVE MODE');
+    const now=(await db.query('SELECT id,revision FROM mp.templates WHERE origin=$1',[origin])).rows;
+    if(now.length!==rows.length||now.some(r=>!rows.some(v=>v.id===r.id&&v.revision===r.revision)))
+      throw Error('Обновите список шаблонов.');
+    await db.query('UPDATE mp.templates SET config=$3, revision=revision+1,updated_at=now() WHERE origin=$1 AND id=$2',[origin,id,stringify(t)]);
+    await db.query('COMMIT');
+    return 'Сохранена редакция '+(revision+1);
+  } catch(e) { await db.query('ROLLBACK'); throw e; }
+  finally {db.release();}
+}
+Object.assign(module.exports,{edit,revisions});

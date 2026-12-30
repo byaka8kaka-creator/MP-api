@@ -100,7 +100,7 @@ async function receive(source, values, position, credentials, context) {
     bodyFields: request.bodyFields.map(mask),
     bodyBytes,
   };
-  const attempts = source.template.safeToRetry ? 3 : 1;
+  const attempts = source.template.safeToRetry ? (context.maxAttempts ?? 3) : 1;
   for (let attempt = 1; ; attempt++) {
     const release = await limiter.acquire(source, values, credentials, signal, onWait);
     let status;
@@ -149,7 +149,8 @@ async function receive(source, values, position, credentials, context) {
     const transient = Boolean(network && network.code !== 'REDIRECT_BLOCKED') ||
       status >= 500 || [420, 429].includes(status);
     if (!transient || attempt >= attempts) throw error;
-    const delay = Math.max(retryDelay ?? 0, 500 * 2 ** (attempt - 1));
+    const delay = Math.max(retryDelay ?? 0, 500 * 2 ** (attempt - 1),
+      status===429 && context.rateDelay ? context.rateDelay(headers,attempt) : 0);
     await onRetry(delay, attempt);
     onWait(delay);
     await context.wait(delay, signal);

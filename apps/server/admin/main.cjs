@@ -35,6 +35,17 @@ async function open() {
   ipcMain.handle('admin',async (event,action,data)=>{
     if (event.sender!==win.webContents || event.senderFrame!==win.webContents.mainFrame || event.senderFrame.url!==url) return {error:'Доступ закрыт.'};
     try {
+      if (action==='attempts') return {result:(await pool.query(
+        'SELECT seq,path,batch,page,attempt,status,network,elapsed_ms,received,retry_ms,advert_ids,sample IS NOT NULL AS available FROM mp.api_attempts WHERE run_id=$1 ORDER BY seq',[data.id])).rows};
+      if (action==='sample') return {result:(await pool.query(
+        'SELECT sample FROM mp.api_attempts WHERE run_id=$1 AND seq=$2',[data.id,data.seq])).rows[0]?.sample};
+      if (action==='importRows') return {result:(await pool.query(
+        data.source==='funnel'?'SELECT day::text,nm_id,sku,metrics FROM mp.funnel_versions WHERE import_id=$1 ORDER BY day,nm_id LIMIT 100':
+          'SELECT day::text,nm_id,payload FROM mp.wb_versions WHERE import_id=$1 ORDER BY day,nm_id,dimensions LIMIT 100',[data.id])).rows};
+      if (action==='revisions') return {result:await require('../catalog.cjs').revisions(pool,data)};
+      if (action==='edit') return {result:await require('../catalog.cjs').edit(pool,data,async detail=>
+        (await dialog.showMessageBox(win,{type:'question',message:'Сохранить новую редакцию?',detail,
+          buttons:['Отмена','Сохранить'],defaultId:0,cancelId:0})).response===1)};
       if (action==='stop') { active?.abort(); return {}; }
       if (action==='execute') {
         if (active) return {error:'Уже выполняется запрос.'};
@@ -92,6 +103,7 @@ async function open() {
       const result = await administer(pool,runtime,action,data);
       return { result };
     } catch (e) {
+      if (action==='edit') return {error:e.code?'Проверьте схему базы и права.':e.message.slice(0,250)};
       if (action==='execute') {
         const {InputError}=require(require('../catalog.cjs').core+'/json.cjs');
         return {error:e instanceof InputError?e.message:'Проверьте подключение к базе и журнал API.'};

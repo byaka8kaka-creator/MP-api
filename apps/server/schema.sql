@@ -73,4 +73,22 @@ CREATE TABLE IF NOT EXISTS mp.api_runs (
  template text NOT NULL, preview boolean NOT NULL, requests integer NOT NULL DEFAULT 0,
  status integer, message text NOT NULL
 );
+CREATE TABLE IF NOT EXISTS mp.api_attempts (
+ run_id bigint REFERENCES mp.api_runs ON DELETE CASCADE, seq int,
+ started timestamptz NOT NULL DEFAULT clock_timestamp(), path text NOT NULL,
+ batch int NOT NULL,page int NOT NULL,attempt int NOT NULL,
+ status int,elapsed_ms int,retry_ms bigint,network text,received int,
+ advert_ids text[],sample text, PRIMARY KEY(run_id,seq)
+);
+CREATE TABLE IF NOT EXISTS mp.template_history (
+ origin text,id text,revision int,config text NOT NULL,updated_at timestamptz,
+ PRIMARY KEY(origin,id,revision)
+);
+CREATE OR REPLACE FUNCTION mp.keep_template() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ INSERT INTO mp.template_history VALUES(OLD.origin,OLD.id,OLD.revision,OLD.config,OLD.updated_at);
+ RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER keep_template BEFORE UPDATE ON mp.templates
+ FOR EACH ROW EXECUTE FUNCTION mp.keep_template();
 COMMIT;

@@ -214,6 +214,13 @@ test('server catalog, repeat import, key isolation and endpoint conflicts',{skip
   doc.templates[0].name='Changed';
   await save(api.unpack(JSON.stringify(doc)));
   assert.equal((await api.catalog(pool)).templates.find(v=>v.name==='Changed').revision,2);
+  const identity={origin:doc.origin,id:'dependent'};
+  const versions=await api.revisions(pool,identity);
+  assert.equal(versions.length,2);
+  const rollback={...identity,revision:2,config:versions[1].config};
+  await api.edit(pool,rollback,async()=>true);
+  assert.equal((await api.revisions(pool,identity))[0].revision,3);
+  await assert.rejects(api.edit(pool,rollback,async()=>true),/Обновите/);
   pack.connections.get('wildberries').endpoints[0].url='https://invalid.example/';
   await assert.rejects(save(pack),/Конфликт/);
   await api.credential(pool,dir,'checkKey',data);
@@ -244,7 +251,7 @@ test('server executes daily pages and dependent ad requests with no partial writ
   const config=desktopPackage();
   config.origin='office06';
   config.connections[0].endpoints.push({id:'adv',name:'Реклама',url:'https://advert-api.wildberries.ru'});
-  const base={connectionId:'wildberries',published:true,method:'GET',endpointId:'adv',response:{rows:'rows'}};
+  const base={safeToRetry:true,connectionId:'wildberries',published:true,method:'GET',endpointId:'adv',response:{rows:'rows'}};
   config.templates=[
     {...base,id:'count',name:'Список',path:'/adv/v1/promotion/count',response:{rows:'adverts'}},
     {...base,id:'ads',name:'Статистика',path:'/api/advert/v4/fullstats',parameters:[
@@ -295,6 +302,16 @@ test('server executes daily pages and dependent ad requests with no partial writ
       conversionType:'direct',currency:'RUB',views:1,clicks:0,ctr:0,cpc:0,sum:0,atbs:0,orders:0,cr:0,shks:0,sumPrice:0,canceled:0}))});
   }});
   assert.deepEqual(parts,['1,2','3']);
+  const details=(await pool.query('SELECT * FROM mp.api_attempts WHERE run_id=(SELECT max(id) FROM mp.api_runs) ORDER BY seq')).rows;
+  assert.equal(JSON.parse(details[0].sample).adverts.length,2);
+  assert.deepEqual(details.slice(1).map(r=>r.advert_ids),[['1','2'],['3']]);
+  let retries=0;
+  await execute(pool,dir,{...input,preview:true,maxAttempts:2,delaySeconds:1},{fetcher:(...args)=>retries++===0?
+    Response.json({detail:'test-token'},{status:429}):fetcher(...args)});
+  const attempts=(await pool.query('SELECT * FROM mp.api_attempts WHERE run_id=(SELECT max(id) FROM mp.api_runs) ORDER BY seq')).rows;
+  assert.deepEqual(attempts.map(r=>r.status),[429,200]);
+  assert.equal(attempts[0].retry_ms,'1000');
+  assert.doesNotMatch(JSON.stringify(attempts),/test-token/);
   assert.equal(await total(),initial+2);
   assert.doesNotMatch(JSON.stringify((await pool.query('select * from mp.api_runs')).rows),/test-token/);
 });
