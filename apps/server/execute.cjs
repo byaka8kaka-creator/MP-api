@@ -21,7 +21,7 @@ function destination(url,method) {
   const kind=reports.get(url.host+url.pathname);
   demand(url.protocol==='https:' && hosts.has(url.host) &&
     (method==='GET'||(method==='POST' && ['wb','fbs','funnel'].includes(kind))),
-    'Этот адрес или метод не поддерживается для чтения в версии 0.8.');
+    'Этот адрес или метод не поддерживается для чтения в версии 0.9.');
   return kind;
 }
 

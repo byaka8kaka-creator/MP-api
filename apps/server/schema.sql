@@ -115,4 +115,77 @@ CREATE TABLE IF NOT EXISTS mp.storage(
  warning text, used bigint DEFAULT 0, heartbeat timestamptz
 );
 INSERT INTO mp.storage(id) VALUES(1) ON CONFLICT DO NOTHING;
+-- Manual sources have their own revision history. They do not extend WB API coverage.
+CREATE TABLE IF NOT EXISTS mp.market_files (
+ id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ kind text NOT NULL CHECK(kind IN ('calendar','priceva')),
+ scope text NOT NULL, filename text NOT NULL, checksum text NOT NULL,
+ received_at timestamptz NOT NULL DEFAULT now(),
+ summary jsonb NOT NULL, active boolean NOT NULL DEFAULT true,
+ UNIQUE(kind,scope,checksum)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS market_active ON mp.market_files(kind,scope) WHERE active;
+CREATE TABLE IF NOT EXISTS mp.promo_terms (
+ file_id bigint REFERENCES mp.market_files, sheet text, line int, sku text NOT NULL,
+ starts date NOT NULL, ends date NOT NULL CHECK(ends>=starts), discount numeric,
+ buyer_min numeric, market_min numeric, notes jsonb NOT NULL,
+ PRIMARY KEY(file_id,sheet,line)
+);
+CREATE TABLE IF NOT EXISTS mp.promo_events (
+ file_id bigint, sheet text, line int, starts date NOT NULL, ends date NOT NULL CHECK(ends>=starts),
+ platform text NOT NULL, kind text NOT NULL, label text NOT NULL, uncertain boolean NOT NULL,
+ PRIMARY KEY(file_id,sheet,line,starts,ends,platform,kind,label),
+ FOREIGN KEY(file_id,sheet,line) REFERENCES mp.promo_terms
+);
+CREATE TABLE IF NOT EXISTS mp.priceva_products (
+ file_id bigint REFERENCES mp.market_files, sku text, observed_at timestamptz NOT NULL,
+ rrp numeric, barcode text, brand text, title text, PRIMARY KEY(file_id,sku)
+);
+CREATE TABLE IF NOT EXISTS mp.priceva_offers (
+ file_id bigint, sku text, platform text, seller text, price numeric NOT NULL CHECK(price>0),
+ PRIMARY KEY(file_id,sku,platform,seller), FOREIGN KEY(file_id,sku) REFERENCES mp.priceva_products
+);
+CREATE OR REPLACE VIEW mp.priceva_current AS
+ SELECT p.file_id,p.observed_at,(p.observed_at AT TIME ZONE 'Europe/Moscow')::date AS day,p.sku,
+        p.brand,p.title,p.barcode,p.rrp,o.platform,o.seller,o.price,
+        o.price<p.rrp AS violation, round(100*(p.rrp-o.price)/nullif(p.rrp,0),2) AS below_pct
+ FROM mp.priceva_products p JOIN mp.market_files f ON f.id=p.file_id AND f.active
+ JOIN mp.priceva_offers o USING(file_id,sku);
+CREATE OR REPLACE VIEW mp.promo_current AS
+ SELECT t.file_id,t.sheet,t.line,t.sku,t.discount,t.buyer_min,t.market_min,
+        e.starts,e.ends,e.platform,e.kind,e.label,e.uncertain
+ FROM mp.promo_terms t JOIN mp.market_files f ON f.id=t.file_id AND f.active
+ JOIN mp.promo_events e USING(file_id,sheet,line);
+CREATE OR REPLACE VIEW mp.promo_days AS
+ WITH periods AS (
+    SELECT DISTINCT t.starts,t.ends FROM mp.promo_terms t JOIN mp.market_files f ON f.id=t.file_id AND f.active
+ ), boundaries AS (
+    SELECT DISTINCT p.ends AS day FROM periods p JOIN periods n ON n.starts=p.ends AND n.ends>p.ends
+ ), expanded AS (
+    SELECT e.*, e.starts+g AS day FROM mp.promo_current e,generate_series(0,e.ends-e.starts) g
+ )
+ SELECT day,sku,platform,array_agg(DISTINCT kind ORDER BY kind) AS kinds,
+        array_agg(DISTINCT sheet ORDER BY sheet) AS sheets,
+        bool_or(uncertain) AS uncertain, day IN (SELECT day FROM boundaries) AS transition,
+        CASE WHEN count(DISTINCT buyer_min)=1 THEN min(buyer_min) END AS buyer_min,
+        CASE WHEN count(DISTINCT market_min)=1 THEN min(market_min) END AS market_min
+ FROM expanded GROUP BY day,sku,platform;
+-- Aggregate before joining, so a second seller or campaign cannot multiply orders.
+CREATE OR REPLACE VIEW mp.wb_market_days AS
+ WITH sales AS (
+   SELECT day, btrim(sku) sku, count(*) cards,
+     sum((metrics->>'orderCount')::numeric) orders,
+     sum((metrics->>'orderSum')::numeric) order_sum,
+     sum((metrics->>'buyoutCount')::numeric) buyouts
+   FROM mp.funnel_current GROUP BY day, btrim(sku)
+ ), observed AS (
+   SELECT day,sku,count(*) offers, count(DISTINCT seller) sellers, min(price) min_price,
+     bool_or(violation) below_rrp, max(below_pct) max_discount_pct,
+     count(DISTINCT seller) FILTER (WHERE violation) sellers_below
+   FROM mp.priceva_current WHERE platform='WB' GROUP BY day,sku
+ )
+ SELECT s.day,s.sku,s.cards,s.orders,s.order_sum,s.buyouts,p.kinds,p.sheets,p.transition,
+   p.buyer_min,p.market_min,o.offers,o.sellers,o.min_price,o.below_rrp,o.max_discount_pct,o.sellers_below
+ FROM sales s LEFT JOIN mp.promo_days p ON p.day=s.day AND p.sku=s.sku AND p.platform='WB'
+ LEFT JOIN observed o ON o.day=s.day AND o.sku=s.sku;
 COMMIT;

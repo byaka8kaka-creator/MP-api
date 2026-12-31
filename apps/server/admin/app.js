@@ -1,5 +1,5 @@
 const $ = selector => document.querySelector(selector);
-const pages = ['Состояние сервера','Пользователи','Устройства','Доступ по сети','Журнал доступа','Загрузки WB','Подключения API','Шаблоны запросов','Журнал API','Выгрузки'];
+const pages = ['Состояние сервера','Пользователи','Устройства','Доступ по сети','Журнал доступа','Загрузки WB','Подключения API','Шаблоны запросов','Журнал API','Выгрузки','Акции и демпинг'];
 const labels = {
   pending:'Заявка', approved:'Доступ разрешён', revoked:'Доступ отозван', denied:'Вход отклонён',
   device_approved:'Устройство подтверждено', device_revoked:'Отзыв или отказ',
@@ -585,7 +585,7 @@ function draw() {
     return;
   }
   $('nav').replaceChildren(...pages.map((title,i)=>button(title,()=>{page=i;notice('');draw();if(i===0)refreshDiagnostics();},page===i?'selected':'')));
-  const render = [status,users,devices,settings,log,reports,connections,templates,apiLog,jobsView][page];
+  const render = [status,users,devices,settings,log,reports,connections,templates,apiLog,jobsView,marketing][page];
   $('#view').replaceChildren(...[render()].flat());
 }
 $('#refresh').onclick=()=>run();

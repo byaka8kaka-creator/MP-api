@@ -14,7 +14,7 @@ async function overview(db, cfg) {
   const first = async sql => (await db.query(sql)).rows[0];
   const info = await first(`SELECT current_database() AS name,current_setting('server_version') AS version,
     pg_size_pretty(pg_database_size(current_database())) AS size,
-    EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='mp' AND table_name='credentials' AND column_name='rejected_at') AND to_regclass('mp.api_attempts') IS NOT NULL AND to_regclass('mp.queue') IS NOT NULL AND to_regclass('mp.api_runs') IS NOT NULL AND to_regclass('mp.credentials') IS NOT NULL AND to_regclass('mp.wb_versions') IS NOT NULL AND to_regclass('mp.listener') IS NOT NULL AS ready`);
+    EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='mp' AND table_name='credentials' AND column_name='rejected_at') AND to_regclass('mp.api_attempts') IS NOT NULL AND to_regclass('mp.market_files') IS NOT NULL AND to_regclass('mp.queue') IS NOT NULL AND to_regclass('mp.api_runs') IS NOT NULL AND to_regclass('mp.credentials') IS NOT NULL AND to_regclass('mp.wb_versions') IS NOT NULL AND to_regclass('mp.listener') IS NOT NULL AS ready`);
   if (!info.ready) return { info };
   const users = (await db.query('SELECT login, enabled FROM mp.users ORDER BY login')).rows;
   const devices = (await db.query(`SELECT id, login, name, host(address) AS ip, status, requested_at, last_seen

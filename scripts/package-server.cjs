@@ -29,7 +29,7 @@ for (const [name,url,hash] of assets) {
   if (digest(file)!==hash) throw new Error('SHA256 mismatch: '+name);
 }
 for (const name of ['package.json','package-lock.json','MPApiServer.xml','README.md','UPDATE-04.md','UPDATE-05.md','UPDATE-06.md','UPDATE-061.md','server.example.json',
-  'UPDATE-07.md','UPDATE-08.md','queue.cjs','archive.cjs','catalog.cjs','execute.cjs','reports.cjs','server.cjs','listener.cjs','funnel.cjs','schema.sql','grant-runtime.sql']) {
+  'UPDATE-07.md','UPDATE-08.md','UPDATE-09.md','CHECK-09.sql','queue.cjs','archive.cjs','catalog.cjs','execute.cjs','reports.cjs','server.cjs','listener.cjs','funnel.cjs','schema.sql','grant-runtime.sql']) {
   fs.copyFileSync(path.join(src,name),path.join(dir,name));
 }
 fs.writeFileSync(path.join(dir,'Server.cmd'),fs.readFileSync(path.join(src,'Server.cmd'),'utf8').replace(/\r?\n/g,'\r\n'));

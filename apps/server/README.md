@@ -1,4 +1,6 @@
-# MP API Server 0.8.0 · Windows Server 2025 x64
+# MP API Server 0.9.0 · Windows Server 2025 x64
+
+Обновление с 0.8, загрузка акций и отчётов Priceva описаны в [UPDATE-09.md](UPDATE-09.md).
 
 Обновление с версии 0.7, массовый импорт XLSX, сроки ключей и диагностика PostgreSQL описаны в [UPDATE-08.md](UPDATE-08.md).
 
@@ -20,7 +22,7 @@
 
 * PostgreSQL 19 на том же сервере. В комплекте Node.js 24.24.0 x64, библиотеки сервера и WinSW 2.12.0 для штатного .NET Framework 4.8 Windows Server 2025. Устанавливать Node.js и npm на сервер не нужно.
 * Сертификат HTTPS от доверенного внутреннего центра с именем сервера в SAN, цепочка и закрытый ключ в PEM. Для первого теста с адресом 127.0.0.1 нужен SAN типа IP с этим адресом. Рабочие ПК должны доверять центру выдачи. Закрытый ключ остаётся на сервере.
-* Распакуйте всю папку сервера в защищённый каталог, например C:\Program Files\MP API Server. В PowerShell из этой папки выполните .\Server.cmd self-test. Ожидается «MP API Server 0.8.0 | Node.js 24.24.0 | win32 x64 | OK». Для проверки не нужны база и сертификат.
+* Распакуйте всю папку сервера в защищённый каталог, например C:\Program Files\MP API Server. В PowerShell из этой папки выполните .\Server.cmd self-test. Ожидается «MP API Server 0.9.0 | Node.js 24.24.0 | win32 x64 | OK». Для проверки не нужны база и сертификат.
 * Server.cmd выбирает server.json для serve и check, admin.local.json для административных команд. Пути заданы относительно %ProgramData%\MP-API-Server. Переменная MP_SERVER_CONFIG из старого сеанса игнорируется.
 * Для постоянной работы предусмотрена служба Windows. Active Directory, IIS и Docker не требуются.
 
@@ -122,7 +124,7 @@ Get-CimInstance Win32_Service -Filter "Name='MPApiServer'" | Select-Object Name,
 
 До запуска убедитесь, что служба работает с ограниченными правами LocalService и доступом к нужным файлам. Затем выполните .\MPApiServer.exe start. Проверьте Get-Service MPApiServer, журнал и повторное подключение после перезагрузки. Для остановки и удаления регистрации службы используйте команды stop и uninstall того же файла. Они не удаляют базу данных.
 
-## 7. Панель MP API Admin 0.8.0 для Windows x64
+## 7. Панель MP API Admin 0.9.0 для Windows x64
 
 Панель запускается на самом сервере. Отдельного порта управления нет. Доступ защищают права Windows на admin.local.json и база PostgreSQL. Не выдавайте эти права пользователям настольного клиента. Не храните конфигурацию в каталоге с EXE. Администрирование не требует домена.
 
@@ -136,7 +138,7 @@ Get-CimInstance Win32_Service -Filter "Name='MPApiServer'" | Select-Object Name,
 
 ## Проверка в исходном репозитории
 
-Только на машине сборки нужны Node.js 24, npm, curl и доступ к сети. Из apps/server выполните npm run package:windows. Сервер появится в dist/MP-API-Server-0.8.0-win-x64 с SHA256SUMS.txt. Перенесите предыдущую сборку перед повтором. Для обновления встроенного Node.js меняйте ссылки и проверенные SHA-256 в scripts/package-server.cjs и выпускайте новый комплект.
+Только на машине сборки нужны Node.js 24, npm, curl и доступ к сети. Из apps/server выполните npm run package:windows. Сервер появится в dist/MP-API-Server-0.9.0-win-x64 с SHA256SUMS.txt. Перенесите предыдущую сборку перед повтором. Для обновления встроенного Node.js меняйте ссылки и проверенные SHA-256 в scripts/package-server.cjs и выпускайте новый комплект.
 
 Для разработки установите зависимости через npm ci в корне репозитория и в apps/server. Запустите npm run admin из apps/server с локальной конфигурацией. Для сборки переносимой панели выполните node scripts/package-admin.cjs из корня после чистой установки зависимостей. Готовая папка появится в dist. На Windows ещё требуется проверить запуск службы, сертификаты и права Windows на целевом сервере.
 

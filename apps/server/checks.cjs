@@ -472,3 +472,131 @@ test('0.8 key dates, 401 and diagnostics with the runtime role',{skip:!dbName},a
   assert.ok(diag.pg.port);
   assert.ok(!JSON.stringify(diag).includes('test-token'));
 });
+
+function promoBook() {
+  const b=new Excel.Workbook();
+  b.addWorksheet('свод 2026');
+  const header=['Номенклатура.Артикул','Товар','25.12-15.01',1,'Скидка на согласование','Акционная цена','МРЦ для МП с 01.09.26'];
+  const s=b.addWorksheet('25.12-15.01');
+  s.addRow(header);
+  s.addRow(['5651111у','Товар','Все и Хаммер ВБ 25-27.12','все',0.15,{formula:'100-15',result:85},100]);
+  s.addRow([5651112,'Товар','все ОСГ','все ОСГ',0.5,50,100]);
+  s.addRow([5651113,'Товар','озон+яндекс',null,0.2,80,100]);
+  s.addRow([5651114,'Товар','кто может',null,null,0,100]);
+  const prev=b.addWorksheet('10.12-25.12');
+  prev.addRow([...header.slice(0,2),'10.12-25.12',...header.slice(3)]);
+  prev.addRow(['5651111у','Товар','все','все',0.1,90,100]);
+  b.addWorksheet('свод 2025');
+  b.addWorksheet('10.12-23.12').addRow(['Другая структура']);
+  return b;
+}
+function priceBook(price) {
+  const b=new Excel.Workbook();
+  const s=b.addWorksheet('Отчёт');
+  s.addRow(['Код','Бренд','Категория','Артикул','Название','Уровень цены (РРЦ) руб.',
+    'www.wildberries.ru, Первый, ООО',null,'www.ozon.ru, Второй',null]);
+  s.addRow([null,null,null,null,null,null,'Цена','%','Цена','%']);
+  s.addRow(['5651234у','WB',null,'1234567890123','Товар',100,price,null,100,null]);
+  s.addRow([5660101,null,null,null,null,75,0,null,null,null]);
+  b.addWorksheet('Summary data').addRow(['Не использовать']);
+  return b;
+}
+test('0.9 calendar separates scopes, deduplicates flags and preserves price types',()=>{
+  const {calendar}=require('./admin/market.cjs');
+  const result=calendar(promoBook(),2026);
+  assert.equal(result.summary.sheets.length,2);
+  assert.equal(result.terms[0].buyer_min,85);
+  assert.equal(result.terms[0].market_min,100);
+  assert.equal(result.terms[0].sku,'5651111у');
+  assert.equal(result.terms[0].ends,'2027-01-15');
+  const hammer=result.events.filter(e=>e.kind==='Хаммер');
+  assert.equal(hammer.length,1);
+  assert.equal(hammer[0].platform,'WB');
+  assert.equal(hammer[0].ends,'2026-12-27');
+  assert.equal(result.events.filter(e=>e.kind==='ОСГ').length,3);
+  assert.equal(result.events.filter(e=>e.line===4&&e.platform==='WB').length,0);
+  assert.equal(result.summary.unknown,1);
+  assert.throws(()=>calendar(promoBook(),2027),/Нет листов/);
+});
+test('0.9 Priceva imports only positive observations and reads the code rather than the barcode',()=>{
+  const {priceva,reportStamp}=require('./admin/market.cjs');
+  const stamp=reportStamp('Копия priceva_2026_12_18_060710_Otchet.xlsx');
+  const p=priceva(priceBook(91),stamp);
+  assert.equal(p.scope,'2026-12-18T06:07:10');
+  assert.equal(p.products.length,2);
+  assert.equal(p.offers.length,2);
+  assert.equal(p.offers[0].sku,'5651234у');
+  assert.equal(p.offers[0].seller,'Первый, ООО');
+  assert.equal(p.summary.violations,1);
+  assert.throws(()=>priceva(priceBook(80),'2026-02-31T12:00:00'),/время/);
+});
+test('0.9 import revisions, conflicts, restoration, daily boundaries and XLSX verification',{skip:!dbName},async t=>{
+  assert.match(dbName,/^mp_test_[a-z0-9_]+$/);
+  const api=require('./admin/market.cjs');
+  const db=new Pool({database:dbName});
+  t.after(()=>db.end());
+  const dir=await fs.mkdtemp(require('node:path').join(require('node:os').tmpdir(),'mp-market-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const file=dir+'/test.xlsx';
+  await promoBook().xlsx.writeFile(file);
+  const cal=api.selection(db,'calendar',[file]);
+  await cal.step(0,'2026',false);
+  assert.equal((await api.history(db)).length,0);
+  await cal.step(0,null,true);
+  const days=(await db.query("SELECT * FROM mp.promo_days WHERE platform='WB' AND sku='5651111у' ORDER BY day")).rows;
+  assert.equal(days.length,37);
+  assert.equal(days.filter(d=>d.transition).length,1);
+  assert.equal(days.find(d=>d.transition).buyer_min,null);
+  assert.equal(days.filter(d=>d.kinds.includes('Хаммер')).length,3);
+  const stamp='2026-12-18T06:07:10';
+  const session=()=>api.selection(db,'priceva',[file]);
+  const first=session();
+  await priceBook(88).xlsx.writeFile(file);
+  await first.step(0,stamp,false);
+  const a=await first.step(0,null,true);
+  assert.equal((await session().step(0,stamp,false)).status,'duplicate');
+  const other=session();
+  await other.step(0,'2026-12-19T06:07:10',false);
+  await priceBook(95).xlsx.writeFile(file);
+  await assert.rejects(other.step(0,null,true),/изменился/);
+  const second=session();
+  assert.equal((await second.step(0,stamp,false)).current,a.id);
+  const b=await second.step(0,null,true);
+  const pct=async()=>Number((await api.browse(db,{kind:'priceva',mode:'below'}))[0].pct);
+  assert.equal(await pct(),5);
+  await api.restore(db,a.id,b.id);
+  assert.equal(await pct(),12);
+  await assert.rejects(api.restore(db,a.id,b.id),/Обновите/);
+  assert.equal((await db.query('SELECT count(*)::int n FROM mp.priceva_current')).rows[0].n,2);
+  assert.ok((await api.browse(db,{kind:'calendar',mode:'review'})).length);
+});
+
+test('0.9 WB orders remain unique with two sellers, overlapping campaigns and a missing observation',{skip:!dbName},async t=>{
+  assert.match(dbName,/^mp_test_[a-z0-9_]+$/);
+  const api=require('./admin/market.cjs');
+  const db=new Pool({database:dbName});
+  t.after(()=>db.end());
+  const dir=await fs.mkdtemp(require('node:path').join(require('node:os').tmpdir(),'mp-context-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const file=dir+'/prices.xlsx';
+  const book=priceBook(89);
+  const sheet=book.worksheets[0];
+  sheet.getCell('A3').value='5651111у';
+  sheet.getCell('I1').value='www.wildberries.ru, Другой';
+  await book.xlsx.writeFile(file);
+  const s=api.selection(db,'priceva',[file]);
+  await s.step(0,'2026-12-25T10:10:10',false);
+  await s.step(0,null,true);
+  const i=await db.query("INSERT INTO mp.imports(generated_at,checksum,row_count) VALUES(now(),'ctx-test',2) RETURNING id");
+  await db.query(`INSERT INTO mp.funnel_versions(day,nm_id,generated_at,import_id,sku,title,brand,metrics)
+    VALUES('2026-12-25',955,now(),$1,'5651111у','','','{"orderCount":7}'),
+    ('2026-12-25',956,now(),$1,'5651111','','','{"orderCount":3}')`,[i.rows[0].id]);
+  const rows=(await db.query("SELECT * FROM mp.wb_market_days WHERE day='2026-12-25' AND sku in ('5651111у','5651111')")).rows;
+  assert.equal(rows.length,2);
+  const discounted=rows.find(r=>r.sku==='5651111у');
+  assert.equal(discounted.orders,'7');
+  assert.equal(discounted.sellers,'2');
+  assert.equal(discounted.transition,true);
+  assert.equal(discounted.below_rrp,true);
+  assert.equal(rows.find(r=>r.sku==='5651111').below_rrp,null);
+});

@@ -25,10 +25,33 @@ async function open() {
   win.removeMenu();
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
   win.webContents.on('will-navigate',e=>e.preventDefault());
-  let picked,batch;
+  let picked,batch,market;
   ipcMain.handle('admin',async (event,action,data)=>{
     if (event.sender!==win.webContents || event.senderFrame!==win.webContents.mainFrame || event.senderFrame.url!==url) return {error:'Доступ закрыт.'};
     try {
+      if(action.startsWith('market.')) {
+        const api=require('./market.cjs');
+        try {
+          if(action==='market.choose') {
+            const cal=data.kind==='calendar';
+            const {filePaths}=await dialog.showOpenDialog(win,{properties:cal?['openFile']:['openFile','multiSelections'],
+              filters:[{name:'Excel',extensions:['xlsx']}]});
+            if(!filePaths.length)return {};
+            market=api.selection(pool,cal?'calendar':'priceva',filePaths);
+            return {result:market.items};
+          }
+          if(action==='market.close'){market=null;return {};}
+          if(action==='market.history')return {result:await api.history(pool)};
+          if(action==='market.restore')return {result:await api.restore(pool,data.id,data.previous)};
+          if(action==='market.browse')return {result:await api.browse(pool,data)};
+          if(!market)return {error:'Выберите файлы заново.'};
+          if(action==='market.preview'||action==='market.save')
+            return {result:await market.step(data.index,data.scope,action==='market.save')};
+        }catch(e) {
+          return {error:e instanceof api.Invalid?e.message:e.code?'Ошибка чтения файла или базы · '+e.code:
+            'Не удалось прочитать книгу. Проверьте XLSX и структуру отчёта.'};
+        }
+      }
       if (action==='attempts') return {result:(await pool.query(
         "SELECT seq,path,batch,page,attempt,status,network,elapsed_ms,received,retry_ms,advert_ids,archive,(sample IS NOT NULL OR archive='saved') AS available FROM mp.api_attempts WHERE run_id=$1 ORDER BY seq",[data.id])).rows};
       if (action==='archived') {
