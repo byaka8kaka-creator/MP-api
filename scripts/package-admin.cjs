@@ -15,5 +15,5 @@ packager({
   overwrite: true,
   prune: false,
   afterCopy: [async ({buildPath})=>require('./copy-server-core.cjs')(buildPath)],
-  ignore: file => Boolean(file) && !/^\/(?:node_modules(?:\/|$)|admin(?:\/|$)|(?:server|listener|administration|archive|queue|catalog|execute|reports|funnel)\.cjs$|(?:schema|grant-runtime)\.sql$|package\.json$)/.test(file),
+  ignore: file => Boolean(file) && !/^\/(?:node_modules(?:\/|$)|admin(?:\/|$)|(?:server|promotions|listener|administration|archive|queue|catalog|execute|reports|funnel)\.cjs$|(?:schema|grant-runtime)\.sql$|package\.json$)/.test(file),
 }).then(paths=>console.log(paths)).catch(e=>{ console.error(e); process.exitCode=1; });

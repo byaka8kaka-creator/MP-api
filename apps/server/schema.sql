@@ -151,11 +151,39 @@ CREATE OR REPLACE VIEW mp.priceva_current AS
         o.price<p.rrp AS violation, round(100*(p.rrp-o.price)/nullif(p.rrp,0),2) AS below_pct
  FROM mp.priceva_products p JOIN mp.market_files f ON f.id=p.file_id AND f.active
  JOIN mp.priceva_offers o USING(file_id,sku);
+CREATE TABLE IF NOT EXISTS mp.promo_cards (
+ id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ file_id bigint, slot int NOT NULL, sheet text, line int, sku text NOT NULL, label text NOT NULL,
+ starts date NOT NULL, ends date NOT NULL, base jsonb NOT NULL,
+ UNIQUE(file_id,slot), FOREIGN KEY(file_id,sheet,line) REFERENCES mp.promo_terms
+);
+CREATE TABLE IF NOT EXISTS mp.promo_edits (
+ id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, card_id bigint NOT NULL REFERENCES mp.promo_cards,
+ patch jsonb NOT NULL, author text NOT NULL, edited_at timestamptz NOT NULL DEFAULT now(),
+ note text NOT NULL, origin bigint REFERENCES mp.promo_edits
+);
+CREATE INDEX IF NOT EXISTS promo_history ON mp.promo_edits(card_id,id DESC);
+CREATE OR REPLACE VIEW mp.promo_details AS
+ WITH source AS (
+   SELECT c.*,f.active,coalesce(h.id,0) revision,coalesce(h.patch,'{}') patch,
+     c.base || coalesce(h.patch,'{}') v
+   FROM mp.promo_cards c JOIN mp.market_files f ON f.id=c.file_id
+   LEFT JOIN (SELECT DISTINCT ON (card_id) card_id,id,patch FROM mp.promo_edits ORDER BY card_id,id DESC) h ON h.card_id=c.id
+ )
+ SELECT s.*, (v->>'first')::date AS first_day,(v->>'last')::date AS last_day,
+   (v->>'discount')::numeric / 100 AS discount,(v->>'market_min')::numeric AS market_min,
+   CASE WHEN (v->>'auto')::boolean THEN
+      nullif(floor((v->>'market_min')::numeric*(1-(v->>'discount')::numeric / 100)),0)
+   ELSE (v->>'buyer_min')::numeric END AS buyer_min
+ FROM source s;
 CREATE OR REPLACE VIEW mp.promo_current AS
- SELECT t.file_id,t.sheet,t.line,t.sku,t.discount,t.buyer_min,t.market_min,
-        e.starts,e.ends,e.platform,e.kind,e.label,e.uncertain
- FROM mp.promo_terms t JOIN mp.market_files f ON f.id=t.file_id AND f.active
- JOIN mp.promo_events e USING(file_id,sheet,line);
+ SELECT file_id,sheet,line,sku,discount,buyer_min,market_min,
+   first_day AS starts,last_day AS ends,coalesce(p,'Уточнить') AS platform,
+   v->>'kind' AS kind,label,p IS NULL AS uncertain,
+   coalesce(v->'actual'->>p,'unknown') participation,id AS card_id,revision,
+   starts AS source_start,ends AS source_end
+ FROM mp.promo_details LEFT JOIN LATERAL jsonb_array_elements_text(v->'platforms') a(p) ON true
+ WHERE active;
 CREATE OR REPLACE VIEW mp.promo_days AS
  WITH periods AS (
     SELECT DISTINCT t.starts,t.ends FROM mp.promo_terms t JOIN mp.market_files f ON f.id=t.file_id AND f.active
@@ -166,9 +194,11 @@ CREATE OR REPLACE VIEW mp.promo_days AS
  )
  SELECT day,sku,platform,array_agg(DISTINCT kind ORDER BY kind) AS kinds,
         array_agg(DISTINCT sheet ORDER BY sheet) AS sheets,
-        bool_or(uncertain) AS uncertain, day IN (SELECT day FROM boundaries) AS transition,
+        bool_or(uncertain) AS uncertain, day IN (SELECT day FROM boundaries) OR bool_or(day<source_start OR day>source_end) AS transition,
         CASE WHEN count(DISTINCT buyer_min)=1 THEN min(buyer_min) END AS buyer_min,
-        CASE WHEN count(DISTINCT market_min)=1 THEN min(market_min) END AS market_min
+        CASE WHEN count(DISTINCT market_min)=1 THEN min(market_min) END AS market_min,
+        array_agg(DISTINCT kind ORDER BY kind) FILTER(WHERE participation='yes') AS confirmed_kinds,
+        array_agg(DISTINCT participation ORDER BY participation) AS participation
  FROM expanded GROUP BY day,sku,platform;
 -- Aggregate before joining, so a second seller or campaign cannot multiply orders.
 CREATE OR REPLACE VIEW mp.wb_market_days AS
@@ -185,7 +215,7 @@ CREATE OR REPLACE VIEW mp.wb_market_days AS
    FROM mp.priceva_current WHERE platform='WB' GROUP BY day,sku
  )
  SELECT s.day,s.sku,s.cards,s.orders,s.order_sum,s.buyouts,p.kinds,p.sheets,p.transition,
-   p.buyer_min,p.market_min,o.offers,o.sellers,o.min_price,o.below_rrp,o.max_discount_pct,o.sellers_below
+   p.buyer_min,p.market_min,o.offers,o.sellers,o.min_price,o.below_rrp,o.max_discount_pct,o.sellers_below,p.confirmed_kinds,p.participation
  FROM sales s LEFT JOIN mp.promo_days p ON p.day=s.day AND p.sku=s.sku AND p.platform='WB'
  LEFT JOIN observed o ON o.day=s.day AND o.sku=s.sku;
 COMMIT;

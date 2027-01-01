@@ -134,7 +134,14 @@ async function migrate(pool) {
   if (!role.rowCount) throw new Error('Создайте роль mp_runtime перед обновлением базы.');
   for (const file of ['schema.sql','grant-runtime.sql']) {
     const db = await pool.connect();
-    try { await db.query(fs.readFileSync(__dirname+'/'+file,'utf8')); }
+    try {
+      const sql=fs.readFileSync(__dirname+'/'+file,'utf8');
+      if(file==='schema.sql') {
+        await db.query(sql.replace(/COMMIT;\s*$/, ''));
+        await require('./promotions.cjs').upgrade(db);
+        await db.query('COMMIT');
+      } else await db.query(sql);
+    }
     catch (e) { await db.query('ROLLBACK'); throw e; }
     finally { db.release(); }
   }

@@ -600,3 +600,83 @@ test('0.9 WB orders remain unique with two sellers, overlapping campaigns and a 
   assert.equal(discounted.below_rrp,true);
   assert.equal(rows.find(r=>r.sku==='5651111').below_rrp,null);
 });
+
+test('0.9.1 recovers extended ranges from old calendars including split dates',()=>{
+  const {windows}=require('./promotions.cjs');
+  const sheets=['10.11-25.11','08.09-20.09','04.06-24.06','02.04-19.04'].map(title=>{
+    const [starts,ends]=title.split('-').map(x=>'2026-'+x.split('.').reverse().join('-'));
+    return {title,starts,ends};
+  });
+  const warnings=['09.11-24.11','9.09-15.09, 16-22','03.06-24.06','03.04-19.04'].map((h,i)=>
+    sheets[i].title+' · заголовок '+h+' отличается. Границы взяты из названия листа.');
+  assert.deepEqual(windows({sheets,warnings}).map(r=>[r.starts,r.ends]),[
+    ['2026-11-09','2026-11-25'],['2026-09-08','2026-09-22'],['2026-06-03','2026-06-24'],['2026-04-02','2026-04-19']]);
+});
+
+test('0.9.1 atomic promotion edits, explicit participation, undo and safe carry across revisions',{skip:!dbName},async t=>{
+  assert.match(dbName,/^mp_test_[a-z0-9_]+$/);
+  const api=require('./admin/market.cjs'),{edit,audit}=require('./admin/edits.cjs');
+  const db=new Pool({database:dbName});
+  t.after(()=>db.end());
+  const dir=await fs.mkdtemp(require('node:path').join(require('node:os').tmpdir(),'mp-promo-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const file=dir+'/test.xlsx';
+  async function prepare(offset,extra=false) {
+    const b=new Excel.Workbook(),s=b.addWorksheet('10.11-25.11');
+    s.addRow(['Артикул','Товар','09.11-24.11','Скидка на согласование','Акционная цена','МРЦ для МП']);
+    for(let i=0;i<offset;i++)s.addRow([]);
+    const test=['5651234у','A','распродажа 70%',null,null,1157];
+    s.addRow(test);
+    s.addRow(['5651234','B','все',0.15,2034,2394]);
+    if(extra)s.addRow(test);
+    await b.xlsx.writeFile(file);
+    const batch=api.selection(db,'calendar',[file]);
+    const preview=await batch.step(0,'2026',false);
+    assert.equal(preview.summary.sheets[0].starts,'2026-11-09');
+    return {preview,save:choices=>batch.step(0,null,true,choices)};
+  }
+  const first=await (await prepare(0)).save();
+  const browse=()=>api.browse(db,{kind:'calendar'});
+  const [normal,sale]=(await browse()).sort((a,b)=>a.sku.length-b.sku.length);
+  assert.deepEqual(sale.v.platforms,[]);
+  assert.equal(sale.v.first,'2026-11-09');
+  assert.equal(normal.v.platforms.length,3);
+  assert.equal((await api.browse(db,{kind:'calendar',search:'70%'})).length,1);
+  const items=[sale,normal];
+  for(const changes of [{discount:-5},{last:'2026-02-31'},{first:'2026-11-29'},{kind:'Хаммер'},{actual:{Ozon:'yes'}}])
+    await assert.rejects(edit(db,{items,changes}),api.Invalid);
+  assert.equal((await audit(db,sale.id)).length,0);
+  assert.equal(await edit(db,{items,changes:{platforms:['WB','Ozon'],actual:{WB:'yes',Ozon:'no'},discount:70,auto:true},note:'Тест'}),2);
+  await assert.rejects(edit(db,{items,changes:{discount:15}}),/изменились/);
+  const daily=await db.query("SELECT * FROM mp.promo_days WHERE sku='5651234у' AND day='2026-11-09' ORDER BY platform");
+  assert.equal(daily.rowCount,2);
+  assert.equal(daily.rows[0].confirmed_kinds,null);
+  assert.deepEqual(daily.rows[1].confirmed_kinds,['Распродажа']);
+  assert.equal(daily.rows[1].buyer_min,'347');
+  assert.equal(daily.rows[1].transition,true);
+  const latest=async id=>(await browse()).find(r=>r.id===id);
+  const rev=(await latest(sale.id)).revision;
+  await edit(db,{items:[await latest(normal.id)],restore:'0'});
+  assert.equal((await latest(normal.id)).buyer_min,'2034');
+  const second=await prepare(1);
+  assert.equal(second.preview.transfer.automatic,1);
+  await edit(db,{items:[await latest(sale.id)],restore:'0'});
+  await assert.rejects(second.save(),/изменились/);
+  await edit(db,{items:[await latest(sale.id)],restore:rev});
+  assert.equal((await audit(db,sale.id)).at(-1).note,'Тест');
+  const next=await (await prepare(2)).save();
+  const carried=(await browse()).find(r=>r.sku===sale.sku);
+  assert.equal(carried.buyer_min,'347');
+  assert.ok((await audit(db,carried.id))[0].origin);
+  await assert.rejects(edit(db,{items:[sale],restore:'0'}),/изменились/);
+  const third=await prepare(2,true);
+  const [q]=third.preview.transfer.questions;
+  assert.equal(q.options.length,2);
+  await assert.rejects(third.save(),/Подтвердите/);
+  assert.equal((await api.history(db)).find(f=>f.active&&f.kind==='calendar').id,next.id);
+  const last=await third.save({[q.revision]:q.options[1].slot});
+  assert.equal((await browse()).filter(r=>r.buyer_min==='347').length,1);
+  await api.restore(db,first.id,last.id);
+  assert.equal((await latest(sale.id)).buyer_min,'347');
+  assert.equal((await db.query("SELECT discount FROM mp.promo_terms WHERE file_id=$1 AND sku=$2",[first.id,sale.sku])).rows[0].discount,null);
+});

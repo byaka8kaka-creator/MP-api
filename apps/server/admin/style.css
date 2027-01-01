@@ -8,3 +8,11 @@ dialog .sticky{position:sticky;top:-22px;background:white;padding:12px 0;z-index
 .sticky h2{margin:0}dialog:has(textarea){width:min(670px,94vw)}input[type=checkbox]{width:auto}fieldset{border:1px solid #c8d8d1;border-radius:8px;margin:12px 0}fieldset label{margin:5px 0}fieldset .row{gap:5px}fieldset .row label{display:flex;align-items:center;font-size:13px}fieldset input[type=number]{width:90px}
 .urgent{color:#ac4500;font-weight:600}#diagnostics hr{border:0;border-top:1px solid #dae5df;margin:15px 0}#diagnostics details{margin:8px 0}#diagnostics h2{margin:0}
 dialog:has(progress){width:min(1100px,94vw)}dialog progress{width:100%;accent-color:#09694b}dialog:has(progress) .sticky p{margin:4px 0;font-size:14px}dialog:has(progress) td{padding:9px 6px}
+dialog.promo{width:min(820px,94vw)}.promo form{max-width:none}.promo h3{margin:12px 0 0;font-size:16px}
+.promoFields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px 16px}
+.promoFields label,.promo form .row label{margin:6px 0}.promo details small,.promo article small{display:block}
+.promo article{margin:10px 0;padding:16px}.promo .error:empty{display:none}.promoSearch input{flex:1}
+dialog:has(.promoBar){width:min(1160px,96vw)}.promoBar{position:sticky;top:44px;background:white;padding:6px 0;border-bottom:1px solid #dae5df;z-index:1}
+dialog:has(.promoBar) td:first-child{min-width:132px}dialog:has(.promoBar) td:nth-child(2){min-width:100px}
+.promoSave{position:sticky;bottom:-22px;background:white;border-top:1px solid #dae5df;padding:10px 0;text-align:right}
+.promoSave .error{text-align:left;padding:8px;margin:0 0 6px}

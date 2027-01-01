@@ -28,6 +28,10 @@ async function marketImport(kind) {
   dialog.showModal();
   async function process(write) {
     if(busy)return;
+    if(write&&files.some(f=>f.status==='ready'&&f.transfer?.questions.some(q=>!String(f.choices?.[q.revision]??'')))) {
+      message.textContent='Для каждой спорной правки выберите строку или оставьте правку в архиве.';
+      return;
+    }
     const pending=files.flatMap((f,i)=>!write||f.status==='ready'?[i]:[]);
     let stop=false;
     const halt=button('Остановить после файла',()=>{stop=true;halt.disabled=true;});
@@ -41,7 +45,7 @@ async function marketImport(kind) {
         const value=controls[index].value;
         const scope=!cal&&value.length===16?value+':00':value;
         message.textContent=(write?'Загрузка':'Проверка')+' · '+(n+1)+' из '+pending.length+' · '+f.name;
-        const response=await window.panel.invoke(write?'market.save':'market.preview',{index,scope})
+        const response=await window.panel.invoke(write?'market.save':'market.preview',{index,scope,choices:f.choices})
           .catch(()=>({error:'Нет связи с панелью.'}));
         Object.assign(f,{scope},response.result||{status:'error',detail:response.error});
       }
@@ -53,7 +57,7 @@ async function marketImport(kind) {
     const total=k=>loaded.reduce((sum,f)=>sum+f.summary[k],0);
     const labels={ready:'Готов',saved:'Загружен',error:'Ошибка',duplicate:'Пропущен'};
     list.replaceChildren(grid(['Файл и период','Состав','Результат'],files.map(f=>[
-      el('div',f.name,el('small',f.scope)),marketSummary(f.summary),
+      el('div',f.name,el('small',f.scope)),el('div',marketSummary(f.summary),promoTransfers(f)),
       styled('div',f.status==='error'?'error':f.status==='saved'?'state':'',
         labels[f.status]||'Не проверен',f.id?' № '+f.id:'',
         f.detail?el('p',f.detail):null,f.status==='ready'&&f.current?styled('b','urgent',' Заменит версию № '+f.current):null)
@@ -67,9 +71,9 @@ async function marketImport(kind) {
   }
 }
 function marketBrowse(kind,file=null) {
-  const cal=kind==='calendar';
+  if(kind==='calendar')return browsePromos(file);
   const sku=field('text','',{placeholder:'Артикул целиком, включая суффикс'});
-  const check=field('checkbox','',{checked:!cal});
+  const check=field('checkbox','',{checked:true});
   const table=el('div',el('table'));
   const prev=button('Назад',()=>load(index-1)),next=button('Далее',()=>load(index+1));
   const status=el('small');
@@ -77,7 +81,7 @@ function marketBrowse(kind,file=null) {
   async function load(n) {
     const current=++request;
     prev.disabled=next.disabled=true;
-    const mode=check.checked?(cal?'review':'below'):'all';
+    const mode=check.checked?'below':'all';
     const {result,error}=await window.panel.invoke('market.browse',{kind,id:file?.id,mode,sku:sku.value,page:n});
     if(current!==request)return;
     if(error){table.replaceChildren(el('p',error));return;}
@@ -87,17 +91,13 @@ function marketBrowse(kind,file=null) {
     status.textContent='Страница '+(n+1);
     const num=v=>v==null?'—':Number(v).toLocaleString('ru-RU',{maximumFractionDigits:2});
     const rows=result.slice(0,50);
-    table.replaceChildren(cal?
-      grid(['Артикул','Период','Площадка','Условие','Скидка, %','Акционная цена','МРЦ МП'],rows.map(r=>[
-        el('div',r.sku,el('small',r.sheet+' · строка '+r.line)),r.first+' — '+r.last,r.platform,
-        el('div',r.kind,el('small',r.label)),r.discount==null?'—':num(r.discount*100),num(r.buyer_min),num(r.market_min)])):
-      grid(['Артикул','Фиксация, МСК','Площадка','Продавец','РРЦ','Цена','Ниже РРЦ, %'],rows.map(r=>[
+    table.replaceChildren(grid(['Артикул','Фиксация, МСК','Площадка','Продавец','РРЦ','Цена','Ниже РРЦ, %'],rows.map(r=>[
         r.sku,r.scope.replace('T',' '),r.platform,r.seller,num(r.rrp),num(r.price),num(r.pct)])));
   }
   check.onchange=()=>load(0);
   sku.onkeydown=e=>{if(e.key==='Enter')load(0);};
-  view((cal?'Акции':'Цены продавцов')+(file?' · версия № '+file.id:' · актуальные версии'),
-    sku,styled('div','row',el('label',el('span',check,cal?' Уточнить площадку, даты или цены':' Только ниже РРЦ')),
+  view('Цены продавцов'+(file?' · версия № '+file.id:' · актуальные версии'),
+    sku,styled('div','row',el('label',el('span',check,' Только ниже РРЦ')),
       button('Найти',()=>load(0),'primary'),prev,status,next),table);
   load(0);
 }

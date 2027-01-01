@@ -3,7 +3,9 @@ const fs=require('node:fs/promises');
 const {basename}=require('node:path');
 const {createHash}=require('node:crypto');
 
-class Invalid extends Error {}
+const edits=require('./edits.cjs');
+const {Invalid}=edits;
+const promos=require('../promotions.cjs');
 function check(ok,msg) {if(!ok)throw new Invalid(msg);}
 function cell(row,i) {
   const x=row.getCell(i).value;
@@ -134,8 +136,9 @@ function calendar(book,year) {
     if(price<0)warnings.push(title+' · нет колонки «Акционная цена». Другие цены вместо неё не подставлялись.');
     const first=columns[0];
     const split=columns.length>1&&first.ends<columns[1].starts;
+    const headerStart=first.starts,headerEnd=split?columns.at(-1).ends:first.ends;
     if(first.starts!==range.starts||(!split&&first.ends!==range.ends)||(split&&columns.at(-1).ends!==range.ends))
-      warnings.push(title+' · заголовок '+columns.map(c=>fields[c.j]).join(', ')+' отличается. Границы взяты из названия листа.');
+      warnings.push(title+' · заголовок '+columns.map(c=>fields[c.j]).join(', ')+' отличается. Использован максимальный период.');
     if(!split)Object.assign(first,range);
     else {first.starts=range.starts;columns.at(-1).ends=range.ends;}
     if(!fields[first.j+1]||fields[first.j+1]==='1') columns.push({...range,j:first.j+1});
@@ -192,7 +195,7 @@ function calendar(book,year) {
     check(terms.length>before,'Не найдены артикулы на листе '+title);
     if(unknown)warnings.push(title+' · уточнить площадку или даты у строк · '+unknown);
     if(missing)warnings.push(title+' · неполные цены в строках акций · '+missing);
-    sheets.push({title,...range,products:terms.length-before,events:events.length-previous});
+    sheets.push({title,...range,headerStart,headerEnd,products:terms.length-before,events:events.length-previous});
   }
   check(sheets.length,'Нет листов выбранного года. Проверьте год и названия периодов.');
   return {kind:'calendar',scope:String(year),terms,events,summary:{sheets,items:terms.length,rows:events.length,
@@ -212,7 +215,7 @@ async function version(pool,item) {
   const {rows}=await pool.query('SELECT id,active,checksum=$3 same FROM mp.market_files WHERE kind=$1 AND scope=$2 AND (active OR checksum=$3)',[kind,scope,checksum]);
   return {current:rows.find(r=>r.active)?.id,duplicate:rows.find(r=>r.same)?.id};
 }
-async function insert(pool,item,expected) {
+async function insert(pool,item,expected,choices) {
   const db=await pool.connect();
   const {kind,scope,checksum,filename,summary}=item;
   try {
@@ -232,6 +235,8 @@ async function insert(pool,item,expected) {
         SELECT $1,sheet,line,starts,ends,platform,kind,label,uncertain
         FROM jsonb_to_recordset($2) x(sheet text,line int,starts date,ends date,platform text,kind text,label text,uncertain boolean)`,
         [id,JSON.stringify(item.events)]);
+      await promos.store(db,id,item.cards);
+      if(current)await edits.carry(db,current,id,item,choices);
     } else {
       await db.query(`INSERT INTO mp.priceva_products
         SELECT $1,sku,$3::timestamp AT TIME ZONE 'Europe/Moscow',rrp,barcode,brand,title
@@ -254,14 +259,14 @@ function selection(pool,kind,paths) {
       const name=basename(file);
       return {name,scope:kind==='calendar'?name.match(/20\d\d/)?.[0]||String(new Date().getFullYear()):reportStamp(name)};
     }),
-    async step(index,scope,save) {
+    async step(index,scope,save,choices) {
       check(Number.isInteger(index)&&paths[index],'Выберите файлы заново.');
       if(save) {
         const it=pending.get(index);
         check(it,'Сначала проверьте файл.');
         const bytes=await fs.readFile(paths[index]);
         check(createHash('sha256').update(bytes).digest('hex')===it.checksum,'Файл изменился после проверки.');
-        const id=await insert(pool,it,it.current);
+        const id=await insert(pool,it,it.current,choices);
         pending.delete(index);
         return {id,status:'saved'};
       }
@@ -270,27 +275,41 @@ function selection(pool,kind,paths) {
         parsed.summary.warnings.push('Проверьте время фиксации. Если известен только день, 00:00 — условное время.');
       const {current,duplicate}=await version(pool,parsed);
       const {summary}=parsed;
-      if(duplicate)return {status:'duplicate',detail:'Уже есть версия № '+duplicate,summary};
+      if(duplicate)return {status:'duplicate',detail:'Уже есть версия № '+duplicate,summary:preview(summary)};
       check(!seen.has(parsed.scope),'Два файла с одним временем. Проверьте второй отдельно.');
       seen.add(parsed.scope);
+      let transfer;
+      if(kind==='calendar') {
+        parsed.cards=promos.cards(summary,parsed.terms,parsed.events);
+        if(current) {
+          const {stamp,questions,automatic}=await edits.plan(pool,current,parsed.cards);
+          parsed.stamp=stamp;
+          transfer={questions,automatic};
+        }
+      }
       pending.set(index,{...parsed,current});
-      return {status:'ready',summary,current};
+      return {status:'ready',summary:preview(summary),current,transfer};
     }
   };
 }
-async function history(pool) {
-  return (await pool.query(`SELECT id,kind,filename,scope,active,summary,received_at FROM mp.market_files ORDER BY id DESC`)).rows;
+function preview(summary) {
+  return summary.sheets?{...summary,sheets:promos.windows(summary),
+    warnings:summary.warnings.map(w=>w.replace('Границы взяты из названия листа.','Использован максимальный период.'))}:summary;
 }
-async function browse(pool,{kind,sku='',page=0,mode='all',id=null}) {
+async function history(pool) {
+  return (await pool.query(`SELECT id,kind,filename,scope,active,summary,received_at FROM mp.market_files ORDER BY id DESC`)).rows.map(f=>({...f,summary:preview(f.summary)}));
+}
+async function browse(pool,{kind,sku='',page=0,mode='all',id=null,search=''}) {
   check(Number.isSafeInteger(page)&&page>=0&&page<100000,'Проверьте страницу.');
   const calendar=kind==='calendar';
-  const sql=calendar?`SELECT t.sku,t.sheet,t.line,t.buyer_min,t.market_min,t.discount,
-      e.starts::text first,e.ends::text last,e.platform,e.kind,e.label,e.uncertain
-      FROM mp.promo_terms t JOIN mp.promo_events e USING(file_id,sheet,line)
-      JOIN mp.market_files f ON f.id=t.file_id
-      WHERE (CASE WHEN $1::bigint IS NULL THEN f.active ELSE f.id=$1 END)
-        AND ($2='' OR t.sku=$2) AND ($3<>'review' OR e.uncertain OR t.buyer_min IS NULL OR t.market_min IS NULL)
-      ORDER BY e.starts DESC,t.sku,t.sheet,t.line,e.platform,e.kind,e.label,e.ends,e.file_id`:
+  if(calendar)return (await pool.query(`SELECT id,sku,sheet,line,base,v,revision,label,active,buyer_min,market_min,
+      starts::text AS original_start,ends::text AS original_end
+      FROM mp.promo_details
+      WHERE (CASE WHEN $1::bigint IS NULL THEN active ELSE file_id=$1 END)
+        AND ($2='' OR sku=$2) AND ($3<>'review' OR v->'platforms'='[]' OR buyer_min IS NULL OR market_min IS NULL OR discount IS NULL)
+        AND ($3<>'edited' OR revision>0) AND strpos(lower(label),lower($5))>0
+      ORDER BY first_day DESC,sku,sheet,line,id LIMIT 51 OFFSET $4`,[id,sku.trim(),mode,page*50,search.trim()])).rows;
+  const sql=
     `SELECT p.sku,p.rrp,o.platform,o.seller,o.price,f.scope,
       round(100*(p.rrp-o.price)/nullif(p.rrp,0),2) AS pct
       FROM mp.priceva_products p JOIN mp.priceva_offers o USING(file_id,sku)

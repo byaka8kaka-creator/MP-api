@@ -44,9 +44,11 @@ async function open() {
           if(action==='market.history')return {result:await api.history(pool)};
           if(action==='market.restore')return {result:await api.restore(pool,data.id,data.previous)};
           if(action==='market.browse')return {result:await api.browse(pool,data)};
+          if(action==='market.edit')return {result:await require('./edits.cjs').edit(pool,data)};
+          if(action==='market.audit')return {result:await require('./edits.cjs').audit(pool,data.id)};
           if(!market)return {error:'Выберите файлы заново.'};
           if(action==='market.preview'||action==='market.save')
-            return {result:await market.step(data.index,data.scope,action==='market.save')};
+            return {result:await market.step(data.index,data.scope,action==='market.save',data.choices)};
         }catch(e) {
           return {error:e instanceof api.Invalid?e.message:e.code?'Ошибка чтения файла или базы · '+e.code:
             'Не удалось прочитать книгу. Проверьте XLSX и структуру отчёта.'};
